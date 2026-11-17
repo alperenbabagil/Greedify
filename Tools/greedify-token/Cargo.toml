@@ -1,0 +1,17 @@
+[package]
+name = "greedify-token"
+version = "0.1.0"
+edition = "2021"
+description = "Prints a Spotify access token for Greedify from librespot's saved login."
+license = "MIT"
+publish = false
+
+[dependencies]
+librespot-core = "=0.8.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

@@ -11,11 +11,19 @@ enum MenuBarLabelImage {
     static let maxWidth: CGFloat = 280
     static let spacing: CGFloat = 4
 
-    static func make(symbol: String, text: String) -> NSImage {
+    /// The icon's size, also the slot the live analyser's bars fill in place of the icon (`MenuBarSpectrum`).
+    static var iconSize: NSSize {
         let font = NSFont.menuBarFont(ofSize: 0)
-        let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+        return NSImage(systemSymbolName: "g.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: font.pointSize, weight: .regular))?.size ?? NSSize(width: 16, height: 16)
+    }
+
+    /// A nil `symbol` leaves its slot empty, for the bars drawn over it.
+    static func make(symbol: String?, text: String) -> NSImage {
+        let font = NSFont.menuBarFont(ofSize: 0)
+        let icon = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }?
             .withSymbolConfiguration(.init(pointSize: font.pointSize, weight: .regular))
-        let iconSize = icon?.size ?? .zero
+        let iconSize = icon?.size ?? Self.iconSize
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
@@ -39,6 +47,14 @@ enum MenuBarLabelImage {
         }
         image.isTemplate = true // only the alpha matters; macOS tints it for the menu bar
         image.accessibilityDescription = text
+        return image
+    }
+
+    /// Only the empty slot, for the bars without a lyric line.
+    static func slot() -> NSImage {
+        let image = NSImage(size: iconSize, flipped: false) { _ in true }
+        image.isTemplate = true
+        image.accessibilityDescription = "Greedify"
         return image
     }
 }

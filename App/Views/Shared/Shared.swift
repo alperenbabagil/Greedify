@@ -307,3 +307,48 @@ extension Animation {
     /// resize past a threshold doesn't lag behind the pointer.
     static let layoutChange = Animation.smooth(duration: 0.28)
 }
+
+/// While something opened is on its way (a page's first load, or a play click until the new song shows), the area
+/// ignores clicks at once and, after a quarter second (so instant loads don't flash), dims with a spinner.
+struct WaitingOverlay: ViewModifier {
+    @Environment(\.theme) private var theme
+    let active: Bool
+    let label: String
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if active {
+                ZStack {
+                    theme.background.opacity(visible ? 0.55 : 0)
+                    if visible {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(label)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background {
+                            if theme.isSystem { Capsule().fill(.regularMaterial) }
+                            else { RoundedRectangle(cornerRadius: theme.buttonRadius).fill(theme.raised) }
+                        }
+                        .foregroundStyle(theme.text)
+                        .shadow(radius: 6, y: 2)
+                    }
+                }
+                .contentShape(Rectangle()) // takes the clicks, so nothing underneath reacts
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(Text(label))
+                .task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    withAnimation(.easeOut(duration: 0.15)) { visible = true }
+                }
+                .onDisappear { visible = false }
+            }
+        }
+    }
+}
+
+extension View {
+    func waitingOverlay(_ active: Bool, label: String) -> some View { modifier(WaitingOverlay(active: active, label: label)) }
+}

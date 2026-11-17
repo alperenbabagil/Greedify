@@ -35,7 +35,46 @@ public enum ScriptPlayerState: Sendable { case stopped, playing, paused }
 
 @MainActor @Observable
 public final class PlayerStore {
-    public private(set) var state: PlaybackState?
+    public private(set) var state: PlaybackState? {
+        didSet {
+            // The Mac speaker's own state carries the old song's playing flag into the new one while it loads, so
+            // there librespot's "playing" event ends the wait instead (`apply`).
+            if isStartingPlayback, startingCommandSent, !isLocalActive, let state, Self.startedPlaying(state, from: startingFromURI) {
+                endStartingPlayback()
+            }
+        }
+    }
+    /// From a play click until the new song is actually playing (the window and popover block clicks meanwhile):
+    /// Spotify reports the new song while librespot is still loading it, 2–3 s before the sound. At once if the
+    /// command failed; at most `startingPlaybackLimit`.
+    public private(set) var isStartingPlayback = false
+    /// The longest a play click can block, however slow Spotify is.
+    var startingPlaybackLimit: Duration = .seconds(8)
+    private var startingFromURI: String?
+    private var startingCommandSent = false
+
+    /// Playing, and either another song than before the click or the same one restarted (back near its start).
+    static func startedPlaying(_ state: PlaybackState, from uri: String?) -> Bool {
+        guard state.isPlaying, let item = state.item else { return false }
+        return item.uri != uri || (state.progressMs ?? .max) < 3_000
+    }
+    private var startingPlaybackEnd: Task<Void, Never>?
+
+    private func beginStartingPlayback() {
+        startingFromURI = state?.item?.uri
+        startingCommandSent = false
+        isStartingPlayback = true
+        endStartingPlayback(after: startingPlaybackLimit)
+    }
+
+    private func endStartingPlayback(after delay: Duration? = nil) {
+        startingPlaybackEnd?.cancel()
+        guard let delay else { isStartingPlayback = false; startingPlaybackEnd = nil; return }
+        startingPlaybackEnd = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            if !Task.isCancelled { self?.isStartingPlayback = false }
+        }
+    }
     public private(set) var devices: [Device] = []
     public private(set) var clock = PlaybackClock()
     public private(set) var lastError: SpotifyError?
@@ -62,7 +101,16 @@ public final class PlayerStore {
     private var pollTask: Task<Void, Never>?
     private var sleeper: Task<Void, Never>?
     /// Last context played, remembered so media keys can resume it with no active device.
-    public private(set) var lastContextURI: String?
+    public private(set) var lastContextURI: String? {
+        // Another list (from a poll, or another device): no longer the album around a clicked song.
+        // Another list (from a poll, or another device): no longer the album around a clicked song, unless it's the
+        // one a clicked song was played in before a relaunch.
+        didSet {
+            guard lastContextURI != oldValue else { return }
+            let saved = defaults?.string(forKey: Self.chosenSongKey)?.split(separator: "|").map(String.init)
+            chosenSongURI = saved?.count == 2 && saved?[0] == lastContextURI ? saved?[1] : nil
+        }
+    }
     /// Where the last played track is saved; `nil` keeps nothing across launches.
     let defaults: UserDefaults?
     static let lastPlayedKey = "lastPlayed"
@@ -174,7 +222,11 @@ public final class PlayerStore {
                    isPlaying: fresh?.isPlaying ?? false, at: now())
     }
 
+    /// Counts recorded errors, so a command can tell whether it failed.
+    private var commandFailures = 0
+
     func record(_ error: SpotifyError) {
+        commandFailures += 1
         lastError = error
         if case .rateLimited = error { isRateLimited = true }
     }
@@ -197,6 +249,12 @@ public final class PlayerStore {
         switch event {
         case .trackChanged(let track):
             if track.id != self.track?.id { noteEpisodeProgress() }
+            if reattach == .inPlace || reattach == .nextSong {
+                // The held speaker moved on to the song it had preloaded: hold it for that one.
+                reattach = .inPlace
+                reattachSong = (track, reattachSong?.contextURI)
+                reattachNext = nil
+            }
             isRestored = false
             isLocalActive = true
             let old = state
@@ -208,31 +266,227 @@ public final class PlayerStore {
             await queueNextEpisode()
         case .playing(let id, let position):
             await applyLocal(playing: true, trackID: id, positionMs: position)
+            // Another song can only be the one asked for, even if this arrives before the command returns; the same
+            // song restarted counts only after the command went out.
+            if isStartingPlayback, !(startingFromURI?.hasSuffix(":\(id)") ?? false) || (startingCommandSent && position < 3_000) {
+                endStartingPlayback()
+            }
             await reshuffleIfPending(trackID: id, loaded: false)
+            await restoreModesAfterReattach()
         case .paused(let id, let position):
+            if let device = reattachedDevice, reattachModes != nil, id == track?.id {
+                // Handed over paused: play on.
+                try? await api.play(.resume, deviceID: device)
+                return
+            }
             await applyLocal(playing: false, trackID: id, positionMs: position)
             noteEpisodeProgress()
         case .seeked(let id, let position):
             guard state?.item?.id == id else { return }
             clock.seek(toMs: position, at: now())
         case .stopped, .sessionDisconnected:
+            // A held speaker reports its closed session when its player wakes it, on its way to logging in again:
+            // its song plays on.
+            if event == .sessionDisconnected, reattach == .inPlace { return }
             guard isLocalActive else { return }
             isLocalActive = false
             nudge()
             await refresh() // where did playback go?
+        case .sessionLost:
+            guard isLocalActive, isPlaying, let track else {
+                // Not held: the speaker may be restarted mid-song. Record why, so a music-kept-playing report is diagnosable.
+                ErrorLog.shared.note("speaker session lost but not held (localActive=\(isLocalActive) playing=\(isPlaying) track=\(self.track != nil))")
+                return
+            }
+            ErrorLog.shared.note("speaker session lost while playing \u{201C}\(track.name)\u{201D}; holding the restart until it logs in again")
+            reattach = .inPlace
+            reattachSong = (track, state?.context?.uri)
+            reattachModes = (state?.shuffleState ?? false, state?.repeatState ?? .off)
+            // Spotify's next song, while Spotify still has the queue: if this one ends first, that one starts at once.
+            let queue = try? await api.queue()
+            reattachNext = queue?.currentlyPlaying?.id == track.id ? queue?.queue.first.flatMap { $0.kind == .episode ? nil : $0 } : nil
+        case .speakerLost(let resume):
+            speakerLost(resume: resume)
+        case .speakerReady:
+            guard let pending = reattach else { return }
+            reattach = nil
+            // In a task: the speaker's events must keep flowing while it registers.
+            resumeTask = Task { [weak self] in await self?.reattachSpeaker(pending) }
         case .volume(let percent):
-            guard let s = state, let d = s.device, d.name == localDeviceName else { return }
-            state = s.replacing(device: Device(id: d.id, name: d.name, type: d.type, isActive: d.isActive, volumePercent: percent))
+            showVolume(percent)
         case .shuffle(let on):
+            guard reattach == nil else { return } // a held speaker's new session reports its defaults
             state = state?.replacing(shuffle: on)
         case .repeatMode(let mode):
+            guard reattach == nil else { return }
             state = state?.replacing(repeatMode: mode)
+        case .other("end_of_track"):
+            guard reattach == .inPlace else { return }
+            reattach = .nextSong // unless a preloaded song follows at once, the held speaker may be restarted
+            reattachSongEnded = now()
         case .other:
             break
         }
     }
 
+    // MARK: Speaker session lost
+
+    /// How playback goes back to the Mac speaker once it has logged in to Spotify again.
+    enum Reattach: Equatable {
+        /// Its session closed mid-song, but it plays on: give it back the same song, where it is.
+        case inPlace
+        /// It was replaced mid-song: continue where it stopped.
+        case at(positionMs: Int)
+        /// Its song ended before it was back: continue with the next one.
+        case nextSong
+    }
+    private var reattach: Reattach?
+    private(set) var resumeTask: Task<Void, Never>?
+    /// What the held speaker played (the song and its context), and its shuffle and repeat, which its new session
+    /// forgets. Taken when the session closed: the Web API's view may be gone by the time it's back.
+    private var reattachSong: (track: Track, contextURI: String?)?
+    private var reattachModes: (shuffle: Bool, repeatMode: RepeatMode)?
+    private var reattachedDevice: String?
+    private var reattachNext: Track?
+    /// Between device-list checks while a held speaker registers again: the music may be waiting.
+    var reattachPollInterval: Duration = .milliseconds(250)
+    /// A volume set while the speaker was held.
+    private var reattachVolume: Int?
+    /// The play request reaches librespot a moment after it's sent: start that much further on.
+    static let reattachLeadMs = 250
+    /// A song that ended is started this close to its end, so librespot moves on to the next one by itself.
+    static let endLeadMs = 500
+
+    /// The Mac speaker's session closed but it still plays the song it has: restarting it would cut the music.
+    /// librespot 0.8 logs in again only when its player wakes it (preloading the next song 30 s before the end).
+    public var holdsSpeaker: Bool {
+        switch reattach {
+        case .inPlace?: isPlaying
+        case .nextSong?: reattachSongEnded.map { now().timeIntervalSince($0) < Self.preloadedSongWait } ?? false
+        default: false
+        }
+    }
+    private var reattachSongEnded: Date?
+    /// After its song ends, how long a held speaker gets to start the song it preloaded.
+    static let preloadedSongWait: TimeInterval = 2
+
+    /// The speaker process is gone, and its music with it: stop the clock where it stopped. Spotify may still
+    /// report the Mac playing, so the Mac stays the source of truth until another device shows up.
+    private func speakerLost(resume: Bool) {
+        guard let s = state, s.item != nil, isLocalActive || s.device?.name == localDeviceName else { return }
+        let position = clock.positionMs(at: now())
+        if reattach != .nextSong { // a song that had ended still goes on to the next one
+            reattach = resume && (s.isPlaying || reattach == .inPlace) ? .at(positionMs: position) : nil
+        }
+        isLocalActive = true
+        state = s.replacing(isPlaying: false)
+        clock.sync(progressMs: position, durationMs: s.item?.durationMs ?? 0, isPlaying: false, at: now())
+        // Not resuming by itself: Spotify may have dropped the song with the speaker, so play starts it from here.
+        if reattach == nil { isRestored = true }
+    }
+
+    /// Moves playback to the Mac once Spotify lists the speaker again.
+    ///
+    /// A held speaker is told exactly what to play: Spotify sometimes keeps the cut-off speaker's playback
+    /// (paused) and sometimes deletes it, so neither a transfer nor a plain resume is reliable. For the song
+    /// librespot already plays, a play request is only a seek. A replaced speaker resumes through a transfer:
+    /// librespot 0.8 starts one playing whenever Spotify thinks it plays, `play: false` or not.
+    private func reattachSpeaker(_ how: Reattach) async {
+        defer { resumeTask = nil }
+        var id: String?
+        for _ in 0..<Self.deviceWaitAttempts * 4 {
+            try? await Task.sleep(for: reattachPollInterval)
+            guard let list = try? await api.devices() else { continue }
+            devices = list
+            devicesFetched = true
+            if let found = list.first(where: { $0.name == localDeviceName })?.id { id = found; break }
+        }
+        guard let id, !Task.isCancelled else {
+            ErrorLog.shared.record("\(localDeviceName) didn't register after its session closed; not resuming", category: "player")
+            return
+        }
+        ErrorLog.shared.note("reattaching the speaker (\(String(describing: how)))")
+        do {
+            switch how {
+            case .at(let position):
+                try await api.transferPlayback(to: id, play: true)
+                try await afterTransfer { try await api.seek(toMs: position) }
+            case .nextSong where reattachNext != nil && reattachSong?.contextURI != nil:
+                reattachedDevice = id
+                do {
+                    try await api.play(.context(reattachSong!.contextURI!, startingAt: reattachNext!.uri), deviceID: id)
+                    return
+                } catch {
+                    // e.g. a song the user queued isn't in the context: let the old song run out instead
+                    try await playReattachSong(how, on: id)
+                }
+            case .inPlace, .nextSong:
+                try await playReattachSong(how, on: id)
+            }
+        } catch let e as SpotifyError {
+            record(e)
+        } catch {
+            ErrorLog.shared.record("reattaching the speaker: \(error)", category: "player")
+        }
+    }
+
+    /// Gives the held speaker its song back: where it is now, or (`nextSong`) at its very end, so librespot moves
+    /// on to the next one by itself.
+    private func playReattachSong(_ how: Reattach, on id: String) async throws {
+        guard let song = reattachSong else { return }
+        let position = how == .inPlace
+            ? clock.positionMs(at: now()) + Self.reattachLeadMs // still running: the music never stopped
+            : max(0, song.track.durationMs - Self.endLeadMs)
+        let request = song.contextURI.map {
+            PlayRequest(contextURI: $0, uris: nil, offsetURI: song.track.uri, positionMs: position)
+        } ?? PlayRequest(contextURI: nil, uris: [song.track.uri], offsetURI: nil, positionMs: position)
+        reattachedDevice = id
+        try await api.play(request, deviceID: id)
+    }
+
+    /// Once the reattached speaker plays: shuffle and repeat as they were. librespot 0.8 loads a Web API play in
+    /// list order, so shuffle is re-sent only now.
+    private func restoreModesAfterReattach() async {
+        guard reattachedDevice != nil, let modes = reattachModes else { return }
+        reattachModes = nil
+        reattachedDevice = nil
+        reattachSong = nil
+        reattachNext = nil
+        if modes.shuffle {
+            try? await api.setShuffle(true)
+            state = state?.replacing(shuffle: true)
+        }
+        if modes.repeatMode != .off {
+            try? await api.setRepeat(modes.repeatMode)
+            state = state?.replacing(repeatMode: modes.repeatMode)
+        }
+        if let volume = reattachVolume {
+            reattachVolume = nil
+            try? await api.setVolume(volume)
+            showVolume(volume)
+        }
+    }
+
+    private func showVolume(_ percent: Int) {
+        guard let s = state, let d = s.device, d.name == localDeviceName else { return }
+        state = s.replacing(device: Device(id: d.id, name: d.name, type: d.type, isActive: d.isActive, volumePercent: percent))
+    }
+
+    private func cancelResume() {
+        reattachVolume = nil
+        reattachNext = nil
+        reattach = nil
+        reattachSong = nil
+        reattachModes = nil
+        reattachedDevice = nil
+        resumeTask?.cancel()
+        resumeTask = nil
+        pauseConfirmTask?.cancel()   // a new command (e.g. play within the window) supersedes the pause check
+        pauseConfirmTask = nil
+    }
+
     private func applyLocal(playing: Bool, trackID: String, positionMs: Int) async {
+        if !playing { pauseConfirmTask?.cancel(); pauseConfirmTask = nil }   // the speaker confirmed the pause itself
         isLocalActive = true
         isRestored = false
         if state?.item?.id != trackID {
@@ -266,6 +520,7 @@ public final class PlayerStore {
 
     /// Runs a command, then re-polls. `NO_ACTIVE_DEVICE` moves playback to the Mac (paused) and retries once there.
     func perform(_ command: @escaping @Sendable (String?) async throws -> Void) async {
+        cancelResume() // the user's command wins over picking up after a speaker restart
         do {
             try await command(nil)
         } catch SpotifyError.noActiveDevice {
@@ -286,12 +541,13 @@ public final class PlayerStore {
     /// How long the Mac gets to take over after a transfer before a rejected command is re-sent.
     var deviceWakeDelay: Duration = .milliseconds(500)
 
-    /// Runs a command sent right after a transfer. Spotify answers 403 "Restriction violated" until the new device
-    /// has taken over, so a rejection is retried twice.
+    /// Runs a command sent right after a transfer. Spotify answers 403 "Restriction violated" (or 404 "no active
+    /// device") until the new device has taken over, so a rejection is retried twice.
     private func afterTransfer(_ command: () async throws -> Void) async throws {
         for attempt in 0..<3 {
             do { return try await command() }
             catch SpotifyError.forbidden where attempt < 2 { try? await Task.sleep(for: deviceWakeDelay) }
+            catch SpotifyError.noActiveDevice where attempt < 2 { try? await Task.sleep(for: deviceWakeDelay) }
         }
     }
 
@@ -336,13 +592,19 @@ public final class PlayerStore {
         return id
     }
 
+    /// How long the Mac speaker gets to confirm a pause (with a `paused` event) before it's forced to stop.
+    var pauseConfirmWindow: Duration = .seconds(3)
+    private(set) var pauseConfirmTask: Task<Void, Never>?
+
     /// Play/pause. With no active device, moves playback to the Mac and resumes (or plays the last context).
     public func togglePlayPause() async {
         if isRestored, let track {
             await playRestored(track)
         } else if isPlaying {
+            let wasLocal = isLocalActive
             clock.setPlaying(false, at: now())
             await perform { [api] _ in try await api.pause() }
+            if wasLocal { confirmLocalPause() }
         } else {
             clock.setPlaying(true, at: now())
             let fallback = lastContextURI
@@ -357,6 +619,26 @@ public final class PlayerStore {
                     try await api.play(.resume, deviceID: nil)
                 }
             }
+        }
+    }
+
+    /// After pausing the Mac speaker, make sure the music actually stopped. When librespot's session to Spotify
+    /// has dropped (the every-30–60-min drop), the Web API's `pause` returns 2xx but never reaches librespot, which
+    /// keeps playing the song it already holds — so the user mashes pause and nothing happens. The speaker reports a
+    /// real pause with a `paused` event; if none arrives within `pauseConfirmWindow`, restart librespot to cut the
+    /// sound and re-register the device. The user asked for a pause, so cutting is exactly what they want; the next
+    /// play reconnects the fresh speaker.
+    private func confirmLocalPause() {
+        pauseConfirmTask?.cancel()
+        let window = pauseConfirmWindow
+        pauseConfirmTask = Task { [weak self] in
+            try? await Task.sleep(for: window)
+            guard !Task.isCancelled, let self, self.isLocalActive, self.isPlaying else { return }
+            ErrorLog.shared.record("pause didn't reach the Mac speaker (its Spotify session dropped); restarting it to stop the music",
+                                   category: "player")
+            self.clock.setPlaying(false, at: self.now())
+            self.state = self.state?.replacing(isPlaying: false)
+            await self.restartSpeaker?()
         }
     }
 
@@ -443,16 +725,39 @@ public final class PlayerStore {
         await perform { [api] _ in try await api.seek(toMs: ms) }
     }
 
-    public func setVolume(_ percent: Int) async { await perform { [api] _ in try await api.setVolume(percent) } }
-    public func setShuffle(_ on: Bool) async { await perform { [api] _ in try await api.setShuffle(on) } }
-    public func setRepeat(_ mode: RepeatMode) async { await perform { [api] _ in try await api.setRepeat(mode) } }
+    public func setVolume(_ percent: Int) async {
+        // A held speaker can't be reached, and restarting it would cut the music: set it once it's back.
+        if holdsSpeaker { reattachVolume = percent; showVolume(percent); return }
+        await perform { [api] _ in try await api.setVolume(percent) }
+    }
+    public func setShuffle(_ on: Bool) async {
+        if holdsSpeaker { reattachModes?.shuffle = on; state = state?.replacing(shuffle: on); return }
+        await perform { [api] _ in try await api.setShuffle(on) }
+    }
+    public func setRepeat(_ mode: RepeatMode) async {
+        if holdsSpeaker { reattachModes?.repeatMode = mode; state = state?.replacing(repeatMode: mode); return }
+        await perform { [api] _ in try await api.setRepeat(mode) }
+    }
 
     /// Starts a list. With shuffle on (or `shuffled`), shuffle is sent again once the list has loaded: librespot 0.8
     /// loads a Web API play in list order even while shuffling, and re-sending reshuffles it after the playing track.
     /// Sent together with the play, Spotify may run the two in either order.
-    public func play(_ request: PlayRequest, shuffled: Bool? = nil) async {
+    /// The song clicked on its own (it plays inside its album): that song was chosen, not the album. Nil when a
+    /// list was played.
+    public private(set) var chosenSongURI: String? {
+        didSet { defaults?.set(chosenSongURI.map { "\(lastContextURI ?? "")|\($0)" }, forKey: Self.chosenSongKey) }
+    }
+    static let chosenSongKey = "chosenSong"
+
+    /// Whether `uri` is the list being played because it was chosen (not just the album around a clicked song).
+    public func isPlayingList(_ uri: String) -> Bool { lastContextURI == uri && chosenSongURI == nil }
+
+    /// `song`: the song clicked on its own, played inside `request`'s album.
+    public func play(_ request: PlayRequest, shuffled: Bool? = nil, song: String? = nil) async {
         log.info("play \(request.contextURI ?? request.uris?.first ?? "?", privacy: .public) from \(request.offsetURI ?? "start", privacy: .public)")
-        if let context = request.contextURI { lastContextURI = context }
+        // A song list has no list of its own; a plain resume keeps whatever was playing.
+        let newList = request.contextURI != nil || request.uris != nil
+        if newList { lastContextURI = request.contextURI; chosenSongURI = song }
         // An episode plays alone: nothing to shuffle.
         let isEpisode = request.uris?.first?.hasPrefix("spotify:episode:") == true
         // Its follower rides in the request: nothing to queue after it.
@@ -462,7 +767,16 @@ public final class PlayerStore {
         pendingReshuffle = shuffle && onMac
             ? PendingReshuffle(startTrackID: request.offsetURI.flatMap { Self.trackID(fromURI: $0) }, until: now().addingTimeInterval(10))
             : nil
+        beginStartingPlayback()
+        let failures = commandFailures
         await perform { [api] device in try await api.play(request, deviceID: device) }
+        // The list is known now: the Mac speaker's events never carry it, and the poll that would comes seconds later
+        // (meanwhile a mix's song capture and the window's now-playing page read it).
+        if newList, commandFailures == failures, let s = state {
+            state = s.replacing(context: .some(request.contextURI.map { PlaybackContext(uri: $0, type: ConnectCluster.contextType($0)) }))
+        }
+        startingCommandSent = true
+        if isStartingPlayback, commandFailures != failures { endStartingPlayback() }
         if shuffle && !onMac {
             try? await Task.sleep(for: remoteReshuffleDelay)
             await setShuffle(true)
@@ -491,6 +805,24 @@ public final class PlayerStore {
         uri.hasPrefix("spotify:track:") ? String(uri.dropFirst("spotify:track:".count)) : nil
     }
 
+    /// Plays a popover item (an added one or a search result). A song without a known album has it looked up first;
+    /// returns the item with the album filled in, for the caller to keep.
+    @discardableResult
+    public func play(_ item: QuickPlayItem) async -> QuickPlayItem {
+        var item = item
+        if item.isSong, item.albumURI == nil, let id = item.uri.split(separator: ":").last {
+            do { item.albumURI = try await api.track(id: String(id)).album?.uri }
+            catch let e as SpotifyError { record(e); return item }
+            catch { return item }
+        }
+        guard let request = item.playRequest else {
+            ErrorLog.shared.record("no album for \(item.uri); can't play it", category: "player")
+            return item
+        }
+        await play(request, song: item.isSong ? item.uri : nil)
+        return item
+    }
+
     /// Song radio (spec §4.6): play only this track; autoplay continues with similar songs.
     public func startRadio(trackURI: String) async { await play(.tracks([trackURI])) }
 
@@ -505,7 +837,14 @@ public final class PlayerStore {
 
     public func transfer(to device: Device) async {
         guard let id = device.id else { return }
+        let failures = commandFailures
         await perform { [api] _ in try await api.transferPlayback(to: id, play: true) }
+        // The list was read when the picker opened and Connect reports the move late, so the checkmark
+        // follows the transfer itself.
+        guard commandFailures == failures else { return }
+        devices = devices.map {
+            Device(id: $0.id, name: $0.name, type: $0.type, isActive: $0.id == id, volumePercent: $0.volumePercent)
+        }
     }
 }
 
@@ -550,8 +889,9 @@ extension PlayerStore {
 }
 
 extension PlaybackState {
-    func replacing(isPlaying: Bool? = nil, device: Device? = nil, shuffle: Bool? = nil, repeatMode: RepeatMode? = nil) -> PlaybackState {
+    func replacing(isPlaying: Bool? = nil, device: Device? = nil, shuffle: Bool? = nil, repeatMode: RepeatMode? = nil,
+                   context: PlaybackContext?? = nil) -> PlaybackState {
         PlaybackState(device: device ?? self.device, isPlaying: isPlaying ?? self.isPlaying, progressMs: progressMs, item: item,
-                      shuffleState: shuffle ?? shuffleState, repeatState: repeatMode ?? repeatState, context: context)
+                      shuffleState: shuffle ?? shuffleState, repeatState: repeatMode ?? repeatState, context: context ?? self.context)
     }
 }

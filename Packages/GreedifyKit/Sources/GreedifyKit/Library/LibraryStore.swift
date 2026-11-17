@@ -68,13 +68,19 @@ public final class LibraryStore {
 
     public func clearError() { lastError = nil }
 
-    /// An artist's popular songs. Development mode (2026) has no top-tracks endpoint, so this searches the artist's
+    /// An artist's popular songs: Spotify's own list where the API has one (internal APIs). Development mode (2026)
+    /// has no top-tracks endpoint, so there this searches the artist's
     /// songs (Spotify ranks them by popularity), drops other artists the fuzzy name filter matches, and drops the
     /// same song on another release. Features count: without them a single page often left only 5. At most 10.
     public func popularTracks(for artist: Artist) async -> [Track] {
         let key = "lib:popular2:\(artist.id)"
         let cached = await cache.value(CachedPopular.self, for: key)
         if let cached, now().timeIntervalSince(cached.fetchedAt) < Self.popularTTL { return cached.tracks }
+        if let top = try? await api.topTracks(artistID: artist.id) {
+            let tracks = Array(top.prefix(10))
+            await cache.store(CachedPopular(tracks: tracks, fetchedAt: now()), for: key)
+            return tracks
+        }
         let name = artist.name.replacingOccurrences(of: "\"", with: "")
         guard let found = await run({ try await api.search("artist:\"\(name)\"", types: [.track], offset: 0, limit: 10) })
         else { return cached?.tracks ?? [] }

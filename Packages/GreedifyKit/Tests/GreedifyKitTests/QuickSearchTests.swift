@@ -45,8 +45,10 @@ struct QuickSearchTests {
                         "spotify:playlist:p1", "spotify:playlist:p2", "spotify:playlist:p3"])
     }
 
-    @Test func aSongPlaysAloneEverythingElseAsAContext() {
-        #expect(QuickSearchResult.song(song(1)).item.playRequest == .tracks(["spotify:track:t1"]))
+    @Test func aSongPlaysInItsAlbumEverythingElseAsAContext() {
+        let inAlbum = Track(id: "t1", name: "Song 1", uri: "spotify:track:t1", durationMs: 1000, artists: [],
+                            album: AlbumRef(id: "al9", name: "Album", uri: "spotify:album:al9", images: []))
+        #expect(QuickSearchResult.song(inAlbum).item.playRequest == .context("spotify:album:al9", startingAt: "spotify:track:t1"))
         #expect(QuickSearchResult.album(album(1)).item.playRequest == .context("spotify:album:al1"))
         #expect(QuickSearchResult.artist(artist(1)).item.playRequest == .context("spotify:artist:ar1"))
         #expect(QuickSearchResult.playlist(playlist(1)).item.playRequest == .context("spotify:playlist:p1"))

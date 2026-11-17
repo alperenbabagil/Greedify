@@ -43,15 +43,18 @@ struct AppSettingsTests {
         #expect(s.deviceName == "Studio Mac")
         #expect(s.blockAppleMusic)
         #expect(s.lyricsInMenuBar)
+        #expect(!s.analyserInMenuBar) // moving bars beside the clock are opt-in
         #expect(s.bitrate == 320)
         #expect(s.appCacheMB == 300)
         #expect(s.audioCacheGB == 0)
         #expect(s.librespotConfig.audioCacheLimitBytes == nil)
         s.audioCacheGB = 1
         s.appearance = .dark
+        s.analyserInMenuBar = true
         let reloaded = AppSettings(defaults: d, hostName: "x")
         #expect(reloaded.audioCacheGB == 1)
         #expect(reloaded.appearance == .dark)
+        #expect(reloaded.analyserInMenuBar)
         #expect(reloaded.librespotConfig.audioCacheLimitBytes == 1_073_741_824)
     }
 
@@ -69,6 +72,23 @@ struct AppSettingsTests {
         let images = cover.map { [SpotifyImage(url: URL(string: "https://i.scdn.co/image/\($0)")!, width: 300, height: 300)] } ?? []
         return Track(id: id, name: id, uri: "spotify:track:\(id)", durationMs: 1000, artists: [],
                      album: AlbumRef(id: "a", name: "A", uri: "spotify:album:a", images: images))
+    }
+
+    @Test func aMixReadFromSpotifyReplacesWhatTheQueueCollected() {
+        let d = defaults()
+        let s = AppSettings(defaults: d, hostName: "Mac")
+        _ = s.addMix(link: "spotify:playlist:37i9dQZF1E39vTG3GurFPW", name: "Daily Mix 1")
+        let uri = s.mixes[0].uri
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        s.recordMixTracks(uri: uri, tracks: [track("1"), track("wrong")], at: t0)
+        s.replaceMixTracks(uri: uri, tracks: [track("1"), track("2")], at: t0.addingTimeInterval(60))
+        #expect(s.mixTracks(uri).map(\.id) == ["1", "2"])
+        #expect(s.mixFreshness(uri, at: t0.addingTimeInterval(120))?.outdated == false)
+        #expect(AppSettings(defaults: d, hostName: "Mac").mixTracks(uri).map(\.id) == ["1", "2"])
+        // Not a saved mix, or nothing read: left alone.
+        s.replaceMixTracks(uri: "spotify:playlist:other", tracks: [track("x")])
+        s.replaceMixTracks(uri: uri, tracks: [])
+        #expect(s.mixTracks(uri).map(\.id) == ["1", "2"] && s.mixTracks("spotify:playlist:other").isEmpty)
     }
 
     @Test func mixTracksComeFromTheQueue() {

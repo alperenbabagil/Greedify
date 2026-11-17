@@ -195,6 +195,7 @@ public actor LiveSpotifyAPI: SpotifyAPI {
                       // Development mode (2026) allows at most 10 per page.
                       query: ["offset": String(offset), "limit": String(min(limit, 10)), "include_groups": "album,single"])
     }
+    public func track(id: String) async throws -> Track { try await get(Track.self, "tracks/\(id)") }
     public func artist(id: String) async throws -> Artist { try await get(Artist.self, "artists/\(id)") }
     // Podcasts (development mode 2026: lists take at most 50 per page).
     public func savedShows(offset: Int, limit: Int) async throws -> Paging<SavedShow> {

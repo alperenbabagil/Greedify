@@ -57,6 +57,49 @@ struct PlayerStoreTests {
         #expect(store.lastContextURI == "spotify:playlist:p")
     }
 
+    @Test func transferMovesTheDeviceListsCheckmarkAtOnce() async {
+        let api = FakeSpotifyAPI()
+        let phone = Device(id: "phone", name: "Phone", type: "Smartphone", isActive: true, volumePercent: 80)
+        // Spotify's list still names the phone active right after the transfer (Connect lags).
+        await api.set(devices: [phone, mac])
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        await store.refreshDevices()
+        await store.transfer(to: mac)
+        #expect(store.devices.first { $0.id == "mac" }?.isActive == true)
+        #expect(store.devices.first { $0.id == "phone" }?.isActive == false)
+    }
+
+    @Test func aFailedTransferKeepsTheCheckmark() async {
+        let api = FakeSpotifyAPI()
+        let phone = Device(id: "phone", name: "Phone", type: "Smartphone", isActive: true, volumePercent: 80)
+        await api.set(devices: [phone, mac])
+        await api.fail("transfer", with: .forbidden("no"))
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        await store.refreshDevices()
+        await store.transfer(to: mac)
+        #expect(store.devices.first { $0.id == "phone" }?.isActive == true)
+    }
+
+    @Test func aQuickPlaySongInItsAlbumPlaysThere() async {
+        let api = FakeSpotifyAPI()
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        var song = QuickPlayItem(uri: "spotify:track:t1", name: "Song")
+        song.albumURI = "spotify:album:al"
+        let played = await store.play(song)
+        #expect(played == song)
+        #expect(await api.lastPlay == .context("spotify:album:al", startingAt: "spotify:track:t1"))
+        #expect(await !api.calls.contains("track(t1)"))
+    }
+
+    @Test func aQuickPlaySongWithoutItsAlbumLooksItUpFirst() async {
+        let api = FakeSpotifyAPI()
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        let played = await store.play(QuickPlayItem(uri: "spotify:track:t1", name: "Song"))
+        #expect(played.albumURI == "spotify:album:al-t1")      // the caller keeps it, so it's looked up once
+        #expect(await api.calls.contains("track(t1)"))
+        #expect(await api.lastPlay == .context("spotify:album:al-t1", startingAt: "spotify:track:t1"))
+    }
+
     @Test func pauseWhenPlaying() async {
         let api = FakeSpotifyAPI()
         await api.set(state: playing(true))
@@ -206,6 +249,282 @@ struct PlayerStoreTests {
         await store.apply(.stopped)
         #expect(!store.isLocalActive)
         #expect(store.track?.id == "phone")                             // stopped → asked the API where playback went
+    }
+
+    /// The speaker process was replaced mid-song (its session to Spotify closed): the music stopped, so the clock
+    /// stops too, and once the new speaker has logged in, playback moves back to the Mac where it stopped.
+    @Test func speakerLostMidSongPausesAndResumesOnTheNewSpeaker() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = localStore(api, clock: clock)
+        store.deviceWaitInterval = .zero
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        clock.date = clock.date.addingTimeInterval(10)
+        await store.apply(.speakerLost(resume: true))
+        #expect(!store.isPlaying)
+        clock.date = clock.date.addingTimeInterval(20)
+        #expect(store.positionMs(at: clock.date) == 15_000)            // the seek bar stops with the music
+        await api.set(state: PlaybackState(device: local, isPlaying: true, progressMs: 40_000, item: Fixture.track("t1")))
+        await store.refresh()
+        #expect(!store.isPlaying)                                        // Spotify's stale "playing" doesn't restart it
+        await api.set(devices: [local])
+        store.deviceWakeDelay = .zero
+        await api.fail("seek", with: .noActiveDevice)                   // Spotify hasn't finished the transfer yet
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        let calls = await api.calls
+        // librespot plays a transfer whenever Spotify still thinks it's playing, so it's sent playing.
+        #expect(Array(calls.suffix(3)) == ["transfer(mac,true)", "seek(15000)", "seek(15000)"])
+        #expect(store.lastError == nil)
+    }
+
+    /// A Mac speaker playing `t1` of a playlist, shuffled and repeating, whose session to Spotify just closed.
+    func heldSpeaker(_ api: FakeSpotifyAPI, clock: TestNow) async -> PlayerStore {
+        await api.set(devices: [local])
+        await api.set(state: PlaybackState(device: local, isPlaying: true, progressMs: 0, item: Fixture.track("t1"),
+                                           shuffleState: true, repeatState: .context,
+                                           context: PlaybackContext(uri: "spotify:playlist:p", type: "playlist")))
+        let store = localStore(api, clock: clock)
+        store.deviceWaitInterval = .zero
+        store.reattachPollInterval = .zero
+        store.deviceWakeDelay = .zero
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.shuffle(true))
+        await store.apply(.repeatMode(.context))
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.apply(.sessionLost)
+        return store
+    }
+
+    /// The session closed while the Mac played: librespot plays on, so the speaker is held until it logs in again.
+    /// Spotify may have kept or dropped its playback by then, so the Mac is told exactly what to play: the song it
+    /// already plays, where it is, which librespot takes as a seek. Its new session forgot shuffle and repeat.
+    @Test func aSpeakerThatLogsInAgainMidSongIsReattachedInPlace() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = await heldSpeaker(api, clock: clock)
+        #expect(store.holdsSpeaker)
+        #expect(store.isPlaying)                                         // the music goes on
+        clock.date = clock.date.addingTimeInterval(60)
+        await store.apply(.sessionDisconnected)                          // librespot reconnecting by itself
+        await store.apply(.shuffle(false))                               // its new session's defaults
+        await store.apply(.repeatMode(.off))
+        #expect(store.holdsSpeaker)
+        #expect(store.isLocalActive && store.isPlaying)
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(!store.holdsSpeaker)
+        #expect(await api.calls.last == "play(spotify:playlist:p,mac)")
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t1",
+                                                  positionMs: 65_000 + PlayerStore.reattachLeadMs))
+        await store.apply(.playing(trackID: "t1", positionMs: 65_300))
+        #expect(await api.calls.suffix(2) == ["shuffle(true)", "repeat(context)"])
+        #expect(store.state?.shuffleState == true)
+    }
+
+    /// Volume, shuffle and repeat can't reach a held speaker, and restarting it for them would cut the music:
+    /// they wait for the reattach.
+    @Test func settingsChangedWhileHeldWaitForTheReattach() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        let before = await api.calls.count
+        await store.setVolume(30)
+        await store.setRepeat(.track)
+        #expect(store.holdsSpeaker)
+        #expect(await api.calls.count == before)
+        #expect(store.activeDevice?.volumePercent == 30)
+        #expect(store.state?.repeatState == .track)
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5300))
+        #expect(await api.calls.suffix(3) == ["shuffle(true)", "repeat(track)", "volume(30)"])
+    }
+
+    /// Stopping a held speaker for a pause is fine, but Spotify may have forgotten the song: play starts it again
+    /// from what the Mac knew.
+    @Test func playAfterAHeldSpeakerWasStoppedStartsTheSongWhereItWas() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = await heldSpeaker(api, clock: clock)
+        clock.date = clock.date.addingTimeInterval(10)
+        await store.apply(.speakerLost(resume: false))                  // e.g. restarted for the pause
+        await api.set(state: nil)
+        await store.togglePlayPause()
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t1",
+                                                  positionMs: 15_000))
+    }
+
+    /// Spotify can hand the song over paused.
+    @Test func aSpeakerReattachedPausedIsResumed() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        await store.apply(.paused(trackID: "t1", positionMs: 5000))
+        #expect(await api.calls.last == "play(resume,mac)")
+        #expect(store.isPlaying)
+    }
+
+    /// librespot had preloaded the next song before its session closed: it plays it on by itself. Restarting it
+    /// then would cut that song, so it's held for it, and reattached in place.
+    @Test func aHeldSpeakerThatMovesOnToItsPreloadedSongIsStillHeld() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = await heldSpeaker(api, clock: clock)
+        await store.apply(.other("end_of_track"))
+        #expect(store.holdsSpeaker)                                      // a moment for the next song to start
+        let next = Track(id: "t2", name: "Next", uri: "spotify:track:t2", durationMs: 180_000, artists: [],
+                         album: AlbumRef(id: nil, name: "", uri: "", images: []))
+        await store.apply(.trackChanged(next))
+        await store.apply(.playing(trackID: "t2", positionMs: 0))
+        await store.apply(.sessionDisconnected)
+        clock.date = clock.date.addingTimeInterval(5)
+        #expect(store.holdsSpeaker)
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t2",
+                                                  positionMs: 5000 + PlayerStore.reattachLeadMs))
+    }
+
+    @Test func aHeldSpeakerWithNothingAfterItsSongIsReleasedSoon() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = await heldSpeaker(api, clock: clock)
+        await store.apply(.other("end_of_track"))
+        clock.date = clock.date.addingTimeInterval(3)
+        #expect(!store.holdsSpeaker)
+    }
+
+    /// Spotify's next song, asked for when the session closed, starts at once.
+    @Test func aSongThatEndsBeforeTheSpeakerIsBackGoesStraightToTheNextOne() async {
+        let api = FakeSpotifyAPI()
+        await api.set(upNext: [Fixture.track("t2")])
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        await store.apply(.other("end_of_track"))
+        await store.apply(.speakerLost(resume: true))
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t2",
+                                                  positionMs: nil))
+    }
+
+    /// A song played alone has no context: the Mac is given the song itself.
+    @Test func aSongWithoutAContextIsReattachedAlone() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.deviceWaitInterval = .zero
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.apply(.sessionLost)
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.lastPlay == PlayRequest(contextURI: nil, uris: ["spotify:track:t1"], offsetURI: nil,
+                                                  positionMs: 5000 + PlayerStore.reattachLeadMs))
+    }
+
+    /// The song ended before the speaker was back: it's started at its very end, so the Mac moves on by itself.
+    @Test func aSongThatEndsBeforeTheSpeakerIsBackContinuesWithTheNextOne() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        await store.apply(.other("end_of_track"))
+        await store.apply(.speakerLost(resume: true))
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t1",
+                                                  positionMs: 200_000 - PlayerStore.endLeadMs))
+    }
+
+    @Test func speakerLostWhilePausedOrForSleepDoesNotResume() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.deviceWaitInterval = .zero
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.apply(.speakerLost(resume: false))                  // e.g. restarted after waking from sleep
+        #expect(!store.isPlaying)
+        await store.apply(.speakerReady)
+        #expect(store.resumeTask == nil)
+        await store.apply(.speakerLost(resume: true))                   // already paused: nothing to pick up
+        await store.apply(.speakerReady)
+        #expect(store.resumeTask == nil)
+        #expect(await !api.calls.contains { $0.hasPrefix("transfer") })
+    }
+
+    @Test func aCommandBeforeTheSpeakerIsBackCancelsTheResume() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.deviceWaitInterval = .zero
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.apply(.speakerLost(resume: true))
+        await store.next()
+        await store.apply(.speakerReady)
+        #expect(store.resumeTask == nil)
+        #expect(await !api.calls.contains { $0.hasPrefix("seek") })
+    }
+
+    /// The speaker's Spotify session dropped, so it plays the song it already holds but can't be reached: the Web
+    /// API's pause returns 2xx yet the music plays on. With no `paused` event to confirm it, the speaker is restarted
+    /// to actually stop the sound.
+    @Test func pauseThatTheDetachedSpeakerNeverConfirmsForcesItToStop() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.pauseConfirmWindow = .zero
+        var restarts = 0
+        store.restartSpeaker = { restarts += 1 }
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.togglePlayPause()                                    // pause
+        #expect(await api.calls.contains("pause"))
+        await store.pauseConfirmTask?.value
+        #expect(restarts == 1)                                           // no confirmation arrived, so it's forced
+        #expect(!store.isPlaying)
+    }
+
+    /// A pause the speaker confirms with a `paused` event is left alone: the speaker isn't restarted.
+    @Test func aConfirmedPauseDoesNotRestartTheSpeaker() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.pauseConfirmWindow = .seconds(60)                          // long: the event cancels the check first
+        var restarts = 0
+        store.restartSpeaker = { restarts += 1 }
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.togglePlayPause()                                    // pause
+        await store.apply(.paused(trackID: "t1", positionMs: 5000))      // the speaker stopped, as asked
+        await store.pauseConfirmTask?.value
+        #expect(restarts == 0)
+        #expect(!store.isPlaying)
+    }
+
+    /// Another command within the confirm window supersedes the check: the speaker isn't restarted for the pause.
+    @Test func aLaterCommandWithinTheWindowCancelsThePauseCheck() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [local])
+        let store = localStore(api)
+        store.pauseConfirmWindow = .seconds(60)
+        var restarts = 0
+        store.restartSpeaker = { restarts += 1 }
+        await store.apply(.trackChanged(Self.bare))
+        await store.metadataTask?.value
+        await store.apply(.playing(trackID: "t1", positionMs: 5000))
+        await store.togglePlayPause()                                    // pause
+        await store.next()                                               // a later command supersedes the check
+        #expect(store.pauseConfirmTask == nil)
+        #expect(restarts == 0)
     }
 
     @Test func openingTheUIPollsOnceAndNotInLocalMode() async {

@@ -29,6 +29,7 @@ public protocol SpotifyAPI: Sendable {
     func followedArtists(after: String?, limit: Int) async throws -> CursorPaging<Artist>
     func albumTracks(id: String, offset: Int, limit: Int) async throws -> Paging<Track>
     func artistAlbums(id: String, offset: Int, limit: Int) async throws -> Paging<Album>
+    func track(id: String) async throws -> Track
     func artist(id: String) async throws -> Artist
     func savedShows(offset: Int, limit: Int) async throws -> Paging<SavedShow>
     func showEpisodes(id: String, offset: Int, limit: Int) async throws -> Paging<Track>
@@ -43,4 +44,12 @@ public protocol SpotifyAPI: Sendable {
 
     // Search
     func search(_ query: String, types: [SearchType], offset: Int, limit: Int) async throws -> SearchResults
+
+    /// An artist's popular songs as Spotify ranks them, or nil where there's no such call (the Web API in development
+    /// mode lost it), so the caller searches instead.
+    func topTracks(artistID: String) async throws -> [Track]?
+}
+
+extension SpotifyAPI {
+    public func topTracks(artistID: String) async throws -> [Track]? { nil }
 }

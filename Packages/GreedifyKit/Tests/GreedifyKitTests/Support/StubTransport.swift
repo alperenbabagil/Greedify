@@ -12,6 +12,7 @@ final class StubTransport: HTTPTransport, @unchecked Sendable {
 
     var requests: [URLRequest] { lock.withLock { requestsStore } }
     func setHandler(_ h: @escaping Handler) { lock.withLock { handler = h } }
+    var currentHandler: Handler { lock.withLock { handler } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let h = lock.withLock { requestsStore.append(request); return handler }

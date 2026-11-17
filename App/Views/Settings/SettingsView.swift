@@ -28,6 +28,10 @@ struct GeneralSettings: View {
             Toggle("Launch at login", isOn: $launchAtLogin).onChange(of: launchAtLogin) { LoginItem.set(launchAtLogin) }
             Toggle("Block Apple Music", isOn: Binding(get: { settings.blockAppleMusic }, set: { model.setBlockAppleMusic($0) }))
             Toggle("Lyrics in menu bar", isOn: $settings.lyricsInMenuBar).onChange(of: settings.lyricsInMenuBar) { model.rescheduleLabel() }
+            Toggle("Analyser in menu bar", isOn: $settings.analyserInMenuBar)
+                .disabled(!model.theme.isWinamp)
+            Text("With a Winamp skin, while this Mac plays: moving bars replace the menu-bar icon.")
+                .font(.caption).foregroundStyle(.secondary)
             Picker("Appearance", selection: $settings.appearance) {
                 Text("System").tag(AppearanceMode.system)
                 Text("Light").tag(AppearanceMode.light)

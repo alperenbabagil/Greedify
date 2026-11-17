@@ -314,15 +314,26 @@ struct WinampTransport: View {
     }
 }
 
-/// The analyser: a still spectrum per song (`Analyser.bars`), drawn once per song and play state, never per frame.
-/// Dimmed when paused, empty when nothing is loaded.
+/// The analyser: the real sound while the Mac speaker plays (`LiveSpectrum`, moved by layers, never by SwiftUI);
+/// otherwise a still spectrum per song (`Analyser.bars`), drawn once per song and play state, dimmed when paused
+/// and empty when nothing is loaded.
 struct WinampAnalyser: View {
     @Environment(AppModel.self) private var model
     /// Top to bottom.
     let colors: [ThemeColor]
 
     var body: some View {
-        AnalyserBars(seed: model.player.track?.id, playing: model.player.isPlaying, colors: colors).equatable()
+        @Bindable var settings = model.settings
+        Group {
+            if model.spectrum.isLive {
+                LiveSpectrumBars(colors: colors, count: AnalyserBars.count)
+            } else {
+                AnalyserBars(seed: model.player.track?.id, playing: model.player.isPlaying, colors: colors).equatable()
+            }
+        }
+        .contentShape(Rectangle())
+        // Winamp's analyser had its own right-click menu; this one holds the menu-bar switch (also in Settings).
+        .contextMenu { Toggle("Show in Menu Bar", isOn: $settings.analyserInMenuBar) }
     }
 }
 

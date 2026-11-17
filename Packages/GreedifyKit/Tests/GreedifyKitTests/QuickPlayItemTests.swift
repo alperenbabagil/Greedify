@@ -45,11 +45,33 @@ struct QuickPlayItemTests {
         #expect(AppSettings(defaults: defaults).quickPlay == [song])
     }
 
-    @Test func aSongPlaysAloneAListPlaysAsAContext() {
-        #expect(song.playRequest == .tracks([song.uri]))
+    @Test func aSongPlaysInItsAlbumAListPlaysAsAContext() {
+        // librespot 0.8 rejects a bare `uris` play (403), so a song starts inside its album.
+        var inAlbum = song
+        inAlbum.albumURI = "spotify:album:al"
+        #expect(inAlbum.playRequest == .context("spotify:album:al", startingAt: song.uri))
+        #expect(song.playRequest == nil)    // added before the album was kept: look it up first
         #expect(list.playRequest == .context(list.uri))
         let liked = QuickPlayItem(uri: "spotify:user:listener:collection", name: "Liked Songs")
         #expect(liked.playRequest == .context(liked.uri))
         #expect(song.isSong && !list.isSong)
+    }
+
+    @Test func aLookedUpAlbumIsKeptForAnAddedItemOnly() {
+        let s = AppSettings(defaults: UserDefaults(suiteName: "greedify-test-\(UUID().uuidString)")!)
+        s.addToMenuBar(list)
+        s.addToMenuBar(song)
+        var withAlbum = song
+        withAlbum.albumURI = "spotify:album:al"
+        s.updateInMenuBar(withAlbum)
+        #expect(s.quickPlay == [list, withAlbum])
+        s.updateInMenuBar(QuickPlayItem(uri: "spotify:track:other", name: "Search result"))
+        #expect(s.quickPlay.count == 2)
+    }
+
+    @Test func itemsSavedWithoutAnAlbumStillDecode() throws {
+        let old = #"[{"uri":"spotify:track:x","name":"Old","images":[]}]"#.data(using: .utf8)!
+        let items = try JSONDecoder().decode([QuickPlayItem].self, from: old)
+        #expect(items.first?.albumURI == nil)
     }
 }

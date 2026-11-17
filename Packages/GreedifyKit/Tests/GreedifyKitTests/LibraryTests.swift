@@ -337,6 +337,14 @@ struct PopularTracksTests {
         #expect(await api.calls == [#"search(artist:"Accept",track,0)"#])
     }
 
+    @Test func spotifysOwnTopTracksWhenTheAPIHasThem() async {
+        let api = FakeSpotifyAPI()
+        await api.set(topTracks: (1...12).map { song("\($0)", "Song \($0)", by: ["ar1"]) })
+        let library = store(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        #expect(await library.popularTracks(for: artist).map(\.id) == (1...10).map(String.init))
+        #expect(await api.calls == ["topTracks(ar1)"])
+    }
+
     @Test func cachedForADay() async {
         let api = FakeSpotifyAPI()
         await api.set(search: SearchResults(tracks: Paging(items: [song("1", "A", by: ["ar1"])], next: nil, offset: 0, limit: 10, total: 1),

@@ -113,6 +113,34 @@ struct SpeakerProcessTests {
         #expect(await Self.waitUntil { rig.count() >= 2 })
         #expect(await Self.waitUntil { speaker.isRunning })
         await speaker.stop()
+        var events = speaker.events.makeAsyncIterator()
+        #expect(await events.next() == .sessionLost)
+        #expect(await events.next() == .speakerLost(resume: true))      // the player picks up where it stopped
+    }
+
+    @Test func aLoginIsReportedAsSpeakerReady() async throws {
+        let rig = try Rig(stderr: "[2026-10-02T17:53:09Z INFO  librespot_core::session] Authenticated as 'me' !\\n")
+        let speaker = SpeakerProcess(launcher: Self.launcher, environment: rig.env)
+        speaker.start()
+        var events = speaker.events.makeAsyncIterator()
+        #expect(await events.next() == .speakerReady)
+        await speaker.stop()
+    }
+
+    /// librespot keeps playing the song it has after its session closes: killing it then would cut the music.
+    @Test func aPlayingSpeakerIsNotRestartedUntilItStopsPlaying() async throws {
+        let rig = try Rig(stderr: Self.sessionClosed)
+        let speaker = SpeakerProcess(launcher: Self.launcher, environment: rig.env, reconnectGrace: .milliseconds(200))
+        var playing = true
+        speaker.holdsRestart = { playing }
+        speaker.start()
+        var events = speaker.events.makeAsyncIterator()
+        #expect(await events.next() == .sessionLost)
+        try await Task.sleep(for: .milliseconds(800))
+        #expect(rig.count() == 1)                                         // still playing: left alone
+        playing = false
+        #expect(await Self.waitUntil { rig.count() >= 2 })                // the song ended: replaced
+        await speaker.stop()
     }
 
     @Test func leavesLibrespotAloneWhenItReconnectsItself() async throws {

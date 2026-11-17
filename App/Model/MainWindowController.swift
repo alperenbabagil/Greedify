@@ -135,6 +135,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         center.addObserver(forName: .init("com.alperen.greedify.debug.showMain"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if let model = self?.model { self?.show(model: model) } }
         }
+        // The popover's Open Greedify: the window on what's playing.
+        center.addObserver(forName: .init("com.alperen.greedify.debug.showNowPlaying"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model?.showNowPlaying() }
+        }
     }
 
     static var debugHooksEnabled: Bool {

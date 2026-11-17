@@ -66,7 +66,12 @@ struct QuickPlayRow: View {
     var number: Int?
 
     var body: some View {
-        Button { Task { await model.player.play(item.playRequest) } } label: {
+        Button {
+            Task {
+                let played = await model.player.play(item)
+                if played != item { model.settings.updateInMenuBar(played) }   // keep a looked-up album
+            }
+        } label: {
             if theme.isPlaylistList { playlistLine } else { card }
         }
         .buttonStyle(.plain)
@@ -135,7 +140,7 @@ struct QuickPlayRow: View {
     var isPlaying: Bool {
         let player = model.player
         guard let track = player.track else { return false }
-        return item.isSong ? track.uri == item.uri : player.lastContextURI == item.uri
+        return item.isSong ? track.uri == item.uri : player.isPlayingList(item.uri)
     }
 }
 
@@ -164,7 +169,12 @@ struct QuickSearchField: View {
         }
         .modifier(QuickSearchLook())
         .background { Button("") { focused = true }.keyboardShortcut("f").hidden() }
-        .onAppear { if autofocus { focused = true } }
+        // Set in onAppear, the focus was lost: the field isn't in the popover's window yet while the section slides in.
+        .task {
+            guard autofocus else { return }
+            try? await Task.sleep(for: .milliseconds(50))
+            focused = true
+        }
     }
 }
 

@@ -32,8 +32,18 @@ struct TrackTable: View {
                 // page scrolls it to the middle. Only on a change, so it never fights the user's own scrolling.
                 .onChange(of: model.player.track?.id) { _, id in pendingScroll = id; scrollToPlaying(proxy) }
                 .onChange(of: tracks.count) { if pendingScroll != nil { scrollToPlaying(proxy) } }
+                // Opened from the menu bar on what's playing: go to the song (once per request).
+                .onAppear { revealIfAsked(proxy) }
+                .onChange(of: model.revealRequest) { revealIfAsked(proxy) }
                 .sheet(item: $newPlaylistFor) { NewPlaylistSheet(track: $0) }
         }
+    }
+
+    private func revealIfAsked(_ proxy: ScrollViewProxy) {
+        guard model.revealRequest > model.revealHandled, let id = model.player.track?.id else { return }
+        model.revealHandled = model.revealRequest
+        pendingScroll = id
+        scrollToPlaying(proxy)
     }
 
     private func scrollToPlaying(_ proxy: ScrollViewProxy) {
@@ -181,7 +191,7 @@ struct TrackRow: View {
             if let uri = context.contextURI {
                 await model.player.play(.context(uri, startingAt: context.startsFromTop ? nil : track.uri))
             } else {
-                await model.player.play(.songs(list.map(\.uri), clicked: track.uri))
+                await model.player.play(.song(track, in: list.map(\.uri)), song: track.uri)
             }
         }
     }
@@ -225,7 +235,7 @@ struct TrackContextMenu: View {
         let liked = model.library.isLiked(track)
         Button(liked ? "Unlike" : "Like", systemImage: liked ? "heart.slash" : "heart") { Task { await model.library.toggleLike(track) } }
         if !track.isEpisode {
-            MenuBarToggleButton(item: QuickPlayItem(uri: track.uri, name: track.name, subtitle: track.artistLine, images: track.album?.images ?? []))
+            MenuBarToggleButton(item: QuickPlayItem(uri: track.uri, name: track.name, subtitle: track.artistLine, images: track.album?.images ?? [], albumURI: track.album?.uri))
         }
     }
 }

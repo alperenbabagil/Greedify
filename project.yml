@@ -33,6 +33,8 @@ targets:
         LSApplicationCategoryType: public.app-category.music
         # AppleScript in Spotify's vocabulary (App/Model/Scripting.swift), for now-playing widgets.
         NSAppleScriptEnabled: true
+        # The Winamp skins' live analyser listens to librespot through a Core Audio process tap (App/Model/AudioTap.swift).
+        NSAudioCaptureUsageDescription: Greedify listens to its own speaker to draw the Winamp analyser. Nothing is recorded or sent anywhere.
         OSAScriptingDefinition: Greedify.sdef
         # No Liquid Glass: macOS 26+ draws the pre-glass design for the sidebar, toolbar, popover and controls,
         # so themes and curated skins aren't drawn through translucent glass.

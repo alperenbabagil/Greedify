@@ -445,6 +445,16 @@ public struct PlayRequest: Equatable, Sendable {
         let lower = max(0, min(start, uris.count - 100))
         return .tracks(Array(uris[lower..<min(uris.count, lower + 100)]), startingAt: clicked)
     }
+    /// A click on a song in a list with no context of its own (search results, an artist's popular songs): inside its
+    /// album, from that song. librespot 0.8 can't take a `uris` play (its `spotify:web-api` context doesn't resolve, and
+    /// Spotify answers 403 "Restriction violated"). Without an album, and for an episode (whose "album" is its show,
+    /// which would start the oldest unplayed episode), the list as before.
+    public static func song(_ track: Track, in list: [String]) -> PlayRequest {
+        if track.kind == .track, let album = track.album?.uri, album.hasPrefix("spotify:album:") {
+            return .context(album, startingAt: track.uri)
+        }
+        return .songs(list, clicked: track.uri)
+    }
     /// One episode from `positionMs` (nil: wherever Spotify has it), optionally followed by `next`: episodes can't be
     /// started inside a show context at a chosen episode, and a follower sent here needs no queueing.
     public static func episode(_ uri: String, at positionMs: Int?, then next: String? = nil) -> PlayRequest {

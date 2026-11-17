@@ -12,6 +12,9 @@ public final class AppSettings {
     public var onboardingDone: Bool { didSet { defaults.set(onboardingDone, forKey: "onboardingDone") } }
     public var blockAppleMusic: Bool { didSet { defaults.set(blockAppleMusic, forKey: "blockAppleMusic") } }
     public var lyricsInMenuBar: Bool { didSet { defaults.set(lyricsInMenuBar, forKey: "lyricsInMenuBar") } }
+    /// A Winamp skin's live analyser replaces the menu-bar icon while the Mac plays. Off by default: bars moving
+    /// in the menu bar draw the eye.
+    public var analyserInMenuBar: Bool { didSet { defaults.set(analyserInMenuBar, forKey: "analyserInMenuBar") } }
     /// The podcast pages' "log in again for progress" notice was closed (podcasts spec §5).
     public var podcastNoticeDismissed: Bool { didSet { defaults.set(podcastNoticeDismissed, forKey: "podcastNoticeDismissed") } }
     public var appearance: AppearanceMode { didSet { defaults.set(appearance.rawValue, forKey: "appearance") } }
@@ -50,6 +53,7 @@ public final class AppSettings {
         onboardingDone = defaults.bool(forKey: "onboardingDone")
         blockAppleMusic = defaults.bool(forKey: "blockAppleMusic")
         lyricsInMenuBar = defaults.bool(forKey: "lyricsInMenuBar")
+        analyserInMenuBar = defaults.bool(forKey: "analyserInMenuBar")
         podcastNoticeDismissed = defaults.bool(forKey: "podcastNoticeDismissed")
         appearance = AppearanceMode(rawValue: defaults.string(forKey: "appearance") ?? "") ?? .system
         themeID = defaults.string(forKey: "themeID") ?? ThemeStore.systemID
@@ -92,6 +96,12 @@ public final class AppSettings {
         }
     }
 
+    /// The mix's songs as Spotify lists them now (read directly, not collected from the queue): replaces the list.
+    public func replaceMixTracks(uri: String, tracks: [Track], at date: Date = Date()) {
+        guard mixes.contains(where: { $0.uri == uri }), !tracks.isEmpty else { return }
+        mixSongs[uri] = MixTracks(tracks: Array(tracks.prefix(MixTracks.maxCount)), startedAt: date, lastCapturedAt: date)
+    }
+
     /// When the mix's songs were last seen, and whether playing it would refresh them. `nil` before its first play.
     public func mixFreshness(_ uri: String, at date: Date = Date()) -> (capturedAt: Date, outdated: Bool)? {
         guard let songs = mixSongs[uri], !songs.tracks.isEmpty, let mix = mixes.first(where: { $0.uri == uri }) else { return nil }
@@ -113,6 +123,12 @@ public final class AppSettings {
     public func moveInMenuBar(_ uri: String, to index: Int) {
         guard let from = quickPlay.firstIndex(where: { $0.uri == uri }), quickPlay.indices.contains(index), from != index else { return }
         quickPlay.insert(quickPlay.remove(at: from), at: index)
+    }
+
+    /// Replaces an added item with a newer copy of itself (a song's album looked up on its first play); others are ignored.
+    public func updateInMenuBar(_ item: QuickPlayItem) {
+        guard let index = quickPlay.firstIndex(where: { $0.uri == item.uri }), quickPlay[index] != item else { return }
+        quickPlay[index] = item
     }
 
     public func isInMenuBar(_ uri: String) -> Bool { quickPlay.contains { $0.uri == uri } }

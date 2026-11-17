@@ -176,6 +176,8 @@ struct DetailColumn: View {
                 // A page per list: opening another playlist gets a fresh scroll view and table, not the last
                 // list's. Reused, a short list opened after scrolling far down a long one once drew no rows.
                 .id(model.route?.page)
+                .waitingOverlay(model.openingPages > 0 || model.player.isStartingPlayback,
+                                label: model.player.isStartingPlayback ? "Starting playback…" : "Loading…")
                 .themedSurface(.content)
                 // With the sidebar hidden the traffic lights sit here too, beside the sidebar and refresh buttons (44 pt each).
                 .winampFrame("Playlist", titleBar: TitleBarBand(label: "Greedify", leading: model.windowShowsSidebar ? 100 : 184))
@@ -309,8 +311,10 @@ struct Sidebar: View {
                 .buttonStyle(.plain).themed(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .themedSurface(.inset) // already on the sidebar's fill: no second tint over a backdrop
-                // Rows scroll under this bar: with a recipe it's the sidebar's own fill, so they don't show through.
-                .background { if let m = theme.style?.materials[.sidebar] { MaterialFill(material: m) } }
+                // Rows scroll under this bar: it's the sidebar's own fill (a recipe's material, else its colour), so they don't show through.
+                .background {
+                    if let m = theme.style?.materials[.sidebar] { MaterialFill(material: m) } else if !theme.isSystem { theme.surface }
+                }
                 .overlay(alignment: .top) { ThemedDivider() }
         }
         .sheet(isPresented: $addingMix) { AddMixSheet() }

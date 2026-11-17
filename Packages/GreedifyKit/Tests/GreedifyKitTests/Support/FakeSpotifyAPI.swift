@@ -30,6 +30,12 @@ actor FakeSpotifyAPI: SpotifyAPI {
     func set(savedEpisodePages: [Paging<SavedEpisode>]) { self.savedEpisodePages = savedEpisodePages }
     var failures: [(prefix: String, error: any Error)] = []
     var saved: [SavedTrack] = []
+    var topTracksList: [Track]?
+    func set(topTracks: [Track]?) { topTracksList = topTracks }
+    func topTracks(artistID: String) async throws -> [Track]? {
+        if topTracksList != nil { calls.append("topTracks(\(artistID))") }
+        return topTracksList
+    }
     var failItemsAtOffset: Int?
     func fail(_ prefix: String, with error: SpotifyError) { failures.append((prefix, error)) }
     func fail(_ prefix: String, throwing error: any Error) { failures.append((prefix, error)) }
@@ -100,6 +106,11 @@ actor FakeSpotifyAPI: SpotifyAPI {
     }
     func artistAlbums(id: String, offset: Int, limit: Int) async throws -> Paging<Album> {
         try log("artistAlbums(\(id))"); return Paging(items: [], next: nil, offset: 0, limit: limit, total: 0)
+    }
+    func track(id: String) async throws -> Track {
+        try log("track(\(id))")
+        return Track(id: id, name: "Song", uri: "spotify:track:\(id)", durationMs: 1000, artists: [],
+                     album: AlbumRef(id: "al-\(id)", name: "Album", uri: "spotify:album:al-\(id)", images: []))
     }
     func artist(id: String) async throws -> Artist {
         try log("artist(\(id))"); return Artist(id: id, name: "Artist", uri: "spotify:artist:\(id)", images: nil)

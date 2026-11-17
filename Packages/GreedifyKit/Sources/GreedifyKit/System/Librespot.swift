@@ -76,6 +76,11 @@ public final class LibrespotService {
     }
 
     public var isRunning: Bool { speaker?.isRunning ?? false }
+    /// While true, a speaker whose session closed isn't restarted (see `SpeakerProcess.holdsRestart`).
+    public var holdsRestart: (@MainActor () -> Bool)? {
+        get { speaker?.holdsRestart }
+        set { speaker?.holdsRestart = newValue }
+    }
     /// Player events from the Mac speaker (see `LibrespotEvent`).
     public var events: AsyncStream<LibrespotEvent> { speaker?.events ?? AsyncStream { $0.finish() } }
     public var hasCredentials: Bool { FileManager.default.fileExists(atPath: GreedifyPaths.librespotSystemCache.appendingPathComponent("credentials.json").path) }

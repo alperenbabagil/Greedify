@@ -117,13 +117,16 @@ struct PlaylistView: View {
                          meta: "\(current.trackCount) songs, \(formatDuration(tracks.reduce(0) { $0 + $1.durationMs }))",
                          playURI: current.uri, note: editable || loading ? nil : note(shown: tracks.count, total: current.trackCount),
                          trackURIs: tracks.map(\.uri))
-            if loading && tracks.isEmpty { ProgressView().padding() }
+            // While empty and loading, the page area shows the waiting overlay (WaitingOverlay).
             TrackTable(tracks: tracks, context: TrackListContext(contextURI: current.uri, editablePlaylist: editable ? current : nil,
                                                                 fallbackImages: current.images))
                 .padding(.horizontal, 20)
         }
         .task(id: current.snapshotId) {
-            loading = true; _ = await model.library.tracks(for: current); loading = false
+            loading = true
+            if tracks.isEmpty { await model.opening { _ = await model.library.tracks(for: current) } }
+            else { _ = await model.library.tracks(for: current) }
+            loading = false
             await model.captureMixSongs() // playing now: fill in what the list lacks
         }
     }
@@ -151,7 +154,7 @@ struct LikedSongsView: View {
             }
             .padding(.horizontal, 20)
         }
-        .task { if library.likedTracks.isEmpty { await library.loadMoreLiked() } }
+        .task { if library.likedTracks.isEmpty { await model.opening { await library.loadMoreLiked() } } }
     }
 }
 
@@ -183,6 +186,15 @@ struct MixView: View {
             }
         }
         .task(id: "\(mix.uri) \(playing)") {
+            // Spotify lists a mix's songs now (internal APIs): read them, replacing what the queue collected.
+            if let id = mix.uri.split(separator: ":").last {
+                let read: () async -> Void = {
+                    if let songs = try? await model.api.publicPlaylistTracks(id: String(id)), !songs.isEmpty {
+                        model.settings.replaceMixTracks(uri: mix.uri, tracks: songs)
+                    }
+                }
+                if tracks.isEmpty { await model.opening(read) } else { await read() }
+            }
             await model.captureMixSongs()
             refreshFailed = playing && model.settings.mixFreshness(mix.uri)?.outdated == true
         }
@@ -210,7 +222,7 @@ struct AlbumView: View {
                 .padding(.horizontal, 20)
         }
         .task(id: album.id) {
-            tracks = (try? await model.api.albumTracks(id: album.id, offset: 0, limit: 50).items) ?? []
+            await model.opening { tracks = (try? await model.api.albumTracks(id: album.id, offset: 0, limit: 50).items) ?? [] }
         }
     }
 }
@@ -254,7 +266,7 @@ struct AlbumsGrid: View {
                       circle: false, onOpen: { model.route = .album($0) }, onReachEnd: { Task { await library.loadMoreAlbums() } })
         }
         .navigationTitle("Albums")
-        .task { if library.albums.isEmpty { await library.loadMoreAlbums() } }
+        .task { if library.albums.isEmpty { await model.opening { await library.loadMoreAlbums() } } }
     }
 }
 
@@ -267,7 +279,7 @@ struct ArtistsGrid: View {
                       circle: true, onOpen: { model.route = .artist($0) }, onReachEnd: { Task { await library.loadMoreArtists() } })
         }
         .navigationTitle("Artists")
-        .task { if library.artists.isEmpty { await library.loadMoreArtists() } }
+        .task { if library.artists.isEmpty { await model.opening { await library.loadMoreArtists() } } }
     }
 }
 
@@ -299,10 +311,12 @@ struct ArtistView: View {
         }
         .task(id: artist.id) {
             albums = []; total = nil; photo = nil; popular = []
-            async let songs = model.library.popularTracks(for: artist)
-            if artist.images == nil { photo = try? await model.api.artist(id: artist.id).images }
-            await loadMore()
-            popular = await songs
+            await model.opening {
+                async let songs = model.library.popularTracks(for: artist)
+                if artist.images == nil { photo = try? await model.api.artist(id: artist.id).images }
+                await loadMore()
+                popular = await songs
+            }
         }
     }
 

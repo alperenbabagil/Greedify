@@ -11,6 +11,8 @@ struct SetupView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var login = SpotifyLogin()
+    /// Accessibility is granted in System Settings, which tells this view nothing: checked every second while open.
+    @State private var mediaKeysAllowed = MediaKeyTap.hasPermission
     @State private var launchAtLogin = true // spec §4.11 step 5: on by default
     @State private var spotifyLink: URL?
     @State private var speakerLink: URL?
@@ -18,61 +20,87 @@ struct SetupView: View {
     var body: some View {
         @Bindable var settings = model.settings
         Form {
-            Section {
-                Text("Greedify talks to Spotify through your own developer app. This takes about two minutes.")
-                    .foregroundStyle(.secondary)
-            }
-            Section("1. Create a Spotify developer app") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("• Open developer.spotify.com/dashboard and create an app.")
-                    Text("• Redirect URI: greedify://callback")
-                    Text("• APIs used: Web API. Under User Management, add your Spotify email.")
+            if model.usesSessionLogin {
+                Section {
+                    Text("Greedify signs in to Spotify once, through the Mac speaker. No developer app needed.")
+                        .foregroundStyle(.secondary)
                 }
-                .textSelection(.enabled)
-                Link("Open Spotify Dashboard", destination: URL(string: "https://developer.spotify.com/dashboard")!)
-                TextField("Client ID", text: $clientID)
-            }
-            Section("2. Log in to Spotify") {
-                stepRow(done: loggedIn, title: "Allow Greedify to control playback and read your library") {
-                    Button("Copy Link") { Task { await logIn(presentSheet: false) } }
-                        .disabled(clientID.isEmpty || busy)
-                        .hoverHelp("Copy the login link to paste into any browser")
-                    Button("Log In") { Task { await logIn(presentSheet: true) } }.disabled(clientID.isEmpty || busy)
+                speakerSection("1. Log in to Spotify", title: "Your browser opens once to log in; the Mac then plays and controls Spotify")
+            } else {
+                Section {
+                    Text("Greedify talks to Spotify through your own developer app. This takes about two minutes.")
+                        .foregroundStyle(.secondary)
                 }
-                if !loggedIn, let spotifyLink { CopyLinkRow(url: spotifyLink) }
-            }
-            Section("3. Connect this Mac as a speaker") {
-                stepRow(done: speakerReady, title: "Your browser opens once so the Mac can play Spotify audio") {
-                    Button("Copy Link") { Task { await connectSpeaker(openBrowser: false) } }
-                        .disabled(!loggedIn || busy)
-                        .hoverHelp("Copy the login link to paste into any browser")
-                    Button("Connect") { Task { await connectSpeaker(openBrowser: true) } }.disabled(!loggedIn || busy)
+                Section("1. Create a Spotify developer app") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("• Open developer.spotify.com/dashboard and create an app.")
+                        Text("• Redirect URI: greedify://callback")
+                        Text("• APIs used: Web API. Under User Management, add your Spotify email.")
+                    }
+                    .textSelection(.enabled)
+                    Link("Open Spotify Dashboard", destination: URL(string: "https://developer.spotify.com/dashboard")!)
+                    TextField("Client ID", text: $clientID)
                 }
-                if !speakerReady, let speakerLink { CopyLinkRow(url: speakerLink) }
+                Section("2. Log in to Spotify") {
+                    stepRow(done: loggedIn, title: "Allow Greedify to control playback and read your library") {
+                        Button("Copy Link") { Task { await logIn(presentSheet: false) } }
+                            .disabled(clientID.isEmpty || busy)
+                            .hoverHelp("Copy the login link to paste into any browser")
+                        Button("Log In") { Task { await logIn(presentSheet: true) } }.disabled(clientID.isEmpty || busy)
+                    }
+                    if !loggedIn, let spotifyLink { CopyLinkRow(url: spotifyLink) }
+                }
+                speakerSection("3. Connect this Mac as a speaker", title: "Your browser opens once so the Mac can play Spotify audio")
             }
-            Section("4. Media keys (optional)") {
-                stepRow(done: MediaKeyTap.hasPermission, title: "Allow Accessibility so ▶︎ ⏭ ⏮ control Spotify") {
+            Section("\(step(2)). Media keys (optional)") {
+                stepRow(done: mediaKeysAllowed, title: "Allow Accessibility so ▶︎ ⏭ ⏮ control Spotify") {
                     Button("Allow") { MediaKeyTap.requestPermission() }
                 }
             }
-            Section("5. Launch at login") {
+            Section("\(step(3)). Launch at login") {
                 Toggle("Start Greedify and the Mac speaker when you log in", isOn: $launchAtLogin)
             }
             if let error { Text(error).foregroundStyle(.red) }
             Section {
                 Button("Finish") { finish() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!loggedIn || !speakerReady)
+                    .disabled(!(loggedIn || model.usesSessionLogin) || !speakerReady)
             }
         }
         .formStyle(.grouped)
         .frame(width: 520)
         // Spotify redirecting to greedify://callback from a browser the link was pasted into.
         .onOpenURL { url in login.handleCallback(url) }
+        .task {
+            while !Task.isCancelled {
+                let allowed = MediaKeyTap.hasPermission
+                if allowed != mediaKeysAllowed {
+                    mediaKeysAllowed = allowed
+                    if allowed { model.startMediaKeys() }
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         .onAppear {
             clientID = settings.clientID
             loggedIn = model.tokens.load() != nil
             speakerReady = model.librespot.hasCredentials
+        }
+    }
+
+    /// Step numbers after the login steps: one login step with the session login, three with a developer app.
+    func step(_ n: Int) -> Int { model.usesSessionLogin ? n : n + 2 }
+
+    func speakerSection(_ header: String, title: String) -> some View {
+        Section(header) {
+            stepRow(done: speakerReady, title: title) {
+                Button("Copy Link") { Task { await connectSpeaker(openBrowser: false) } }
+                    .disabled(!(loggedIn || model.usesSessionLogin) || busy)
+                    .hoverHelp("Copy the login link to paste into any browser")
+                Button(model.usesSessionLogin ? "Log In" : "Connect") { Task { await connectSpeaker(openBrowser: true) } }
+                    .disabled(!(loggedIn || model.usesSessionLogin) || busy)
+            }
+            if !speakerReady, let speakerLink { CopyLinkRow(url: speakerLink) }
         }
     }
 
@@ -124,7 +152,7 @@ struct SetupView: View {
                 if openBrowser { NSWorkspace.shared.open(url) } else { copy(url) }
             }
         }
-        if !speakerReady { error = "The speaker login didn't finish. Try Connect again." }
+        if !speakerReady { error = model.usesSessionLogin ? "The login didn't finish. Try Log In again." : "The speaker login didn't finish. Try Connect again." }
     }
 
     func finish() {

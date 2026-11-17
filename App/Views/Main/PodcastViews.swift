@@ -13,7 +13,7 @@ struct ShowsGrid: View {
                       onOpen: { model.route = .show($0) }, onReachEnd: { Task { await library.loadMoreShows() } })
         }
         .navigationTitle("Your Shows")
-        .task { if library.shows.isEmpty { await library.loadMoreShows() } }
+        .task { if library.shows.isEmpty { await model.opening { await library.loadMoreShows() } } }
     }
 }
 
@@ -59,7 +59,7 @@ struct ShowView: View {
                 .padding(.horizontal, 20)
         }
         .task(id: show.id) {
-            _ = await library.episodes(of: show.ref)
+            await model.opening { _ = await library.episodes(of: show.ref) }
             await library.refreshFollow(show)
         }
     }
@@ -76,7 +76,7 @@ struct SavedEpisodesView: View {
             EpisodeTable(episodes: library.savedEpisodes, showShowName: true) { Task { await library.loadMoreSavedEpisodes() } }
                 .padding(.horizontal, 20)
         }
-        .task { if library.savedEpisodes.isEmpty { await library.loadMoreSavedEpisodes() } }
+        .task { if library.savedEpisodes.isEmpty { await model.opening { await library.loadMoreSavedEpisodes() } } }
     }
 }
 

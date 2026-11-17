@@ -43,8 +43,10 @@ final class AppModel {
     let lyricsService: LyricsService
     let librespot = LibrespotService()
     let themes: ThemeStore
-    private(set) var api: LiveSpotifyAPI
+    private(set) var api: any SpotifyAPI
     private(set) var player: PlayerStore
+    /// The Winamp skins' live analyser (window, popover, menu bar).
+    let spectrum = LiveSpectrum()
     private(set) var library: LibraryStore
     private(set) var search: SearchStore
     /// The menu-bar popover's own search (QuickSearch), so typing there leaves the window's search page alone.
@@ -100,8 +102,23 @@ final class AppModel {
     private(set) var banner: String?
     private(set) var isOffline = false
     var needsSetup: Bool {
-        settings.clientID.isEmpty || (tokens.isLoaded && tokens.load() == nil) || !librespot.hasCredentials
+        if usesSessionLogin { return !librespot.hasCredentials }
+        return settings.clientID.isEmpty || (tokens.isLoaded && tokens.load() == nil) || !librespot.hasCredentials
     }
+    /// Pages opening with nothing to show yet (`opening`); the page area blocks clicks with a spinner meanwhile.
+    private(set) var openingPages = 0
+
+    /// Runs a page's first load, counted in `openingPages`.
+    func opening(_ work: () async -> Void) async {
+        openingPages += 1
+        await work()
+        openingPages -= 1
+    }
+
+    /// Spotify through its internal APIs with the Mac speaker's login (the bundle has greedify-token): setup is the
+    /// speaker login alone, no developer app.
+    var usesSessionLogin: Bool { Self.hasTokenTool }
+    static let hasTokenTool = Bundle.main.url(forAuxiliaryExecutable: "greedify-token") != nil
 
     @ObservationIgnored private let diagnostics = Diagnostics()
     @ObservationIgnored private var mediaKeys: MediaKeyTap?
@@ -147,9 +164,16 @@ final class AppModel {
         watchDevRecipes()
     }
 
-    static func makeAPI(clientID: String, tokens: TokenStore, transport: HTTPTransport) -> LiveSpotifyAPI {
-        let auth = AuthService(config: AuthConfig(clientID: clientID, redirectURI: redirectURI), transport: transport)
-        return LiveSpotifyAPI(auth: auth, tokens: tokens, transport: transport)
+    /// Spotify's internal APIs with librespot's saved login. The developer app (Web API) only if the bundle lacks
+    /// greedify-token (a build without Rust).
+    static func makeAPI(clientID: String, tokens: TokenStore, transport: HTTPTransport) -> any SpotifyAPI {
+        guard let tool = Bundle.main.url(forAuxiliaryExecutable: "greedify-token") else {
+            let auth = AuthService(config: AuthConfig(clientID: clientID, redirectURI: redirectURI), transport: transport)
+            return LiveSpotifyAPI(auth: auth, tokens: tokens, transport: transport)
+        }
+        let run = SessionTokenTool(executable: tool, cacheDir: GreedifyPaths.librespotSystemCache)
+        return InternalSpotifyAPI(tokens: SessionTokenProvider(fetch: { try await run.run() }), transport: transport,
+                                  dealer: WebSocketDealer())
     }
 
     var authService: AuthService {
@@ -178,6 +202,46 @@ final class AppModel {
     /// Opens (or brings forward) the main window. It's created fresh and fully released on close.
     func showMainWindow() { mainWindow.show(model: self) }
 
+    /// Opens the window on what's playing (the menu bar's Open Greedify): the list it plays from, else the song's
+    /// album or the episode's show, scrolled to the song. Nothing playing: the window as it was.
+    func showNowPlaying() {
+        Task {
+            // Spotify's own view first: it knows the list even when the Mac's state hasn't caught up.
+            let live = try? await api.playbackState()
+            let context = live?.context?.uri ?? player.state?.context?.uri ?? player.lastContextURI
+            guard let page = NowPlayingPage.for(context: context, track: live?.item ?? player.track) else { showMainWindow(); return }
+            if let route = await route(for: page) { self.route = route }
+            revealRequest += 1
+            showMainWindow()
+        }
+    }
+
+    /// Asks the track tables to scroll to the playing song (counted; a table handles each request once).
+    private(set) var revealRequest = 0
+    @ObservationIgnored var revealHandled = 0
+
+    /// A page's route, from what's loaded where possible; Spotify only for a list the library doesn't hold.
+    private func route(for page: NowPlayingPage) async -> Route? {
+        let track = player.track
+        switch page {
+        case .liked: return .liked
+        case .playlist(let id):
+            let uri = "spotify:playlist:\(id)"
+            if let mix = settings.mixes.first(where: { $0.uri == uri }) { return .mix(mix) }
+            if let playlist = library.playlists.first(where: { $0.id == id }) { return .playlist(playlist) }
+            return (try? await api.playlist(id: id)).map(Route.playlist)
+        case .album(let id):
+            if let track, track.album?.id == id, let album = Album(of: track) { return .album(album) }
+            return nil
+        case .artist(let id):
+            if let ref = track?.artists.first(where: { $0.id == id }), let artist = Artist(ref: ref) { return .artist(artist) }
+            return (try? await api.artist(id: id)).map(Route.artist)
+        case .show(let id):
+            if let show = library.shows.first(where: { $0.id == id }) { return .show(show) }
+            return (try? await api.show(id: id)).map(Route.show)
+        }
+    }
+
     /// Shows a page in the main window, opening the window if it's closed (e.g. from the popover).
     func open(_ route: Route) {
         self.route = route
@@ -203,6 +267,8 @@ final class AppModel {
         catch { ErrorLog.shared.record("can't start the speaker: \(error.localizedDescription)", category: "librespot") }
         // A speaker missing from Spotify's devices is restarted on the next play (a stale librespot connection).
         player.restartSpeaker = { [weak self] in await self?.librespot.restart() }
+        // librespot keeps playing the song it has when its session closes: restarting it then would cut the music.
+        librespot.holdsRestart = { [weak self] in self?.player.holdsSpeaker ?? false }
         // The Mac speaker reports its own playback: no Web API quota spent while it plays.
         Task { [weak self, events = librespot.events] in
             for await event in events { await self?.player.apply(event) }
@@ -265,10 +331,11 @@ final class AppModel {
                 }
             }
         }
-        if tap.start() { mediaKeys = tap }
+        if tap.start() { mediaKeys = tap; mediaKeysActive = true }
     }
 
-    var mediaKeysActive: Bool { mediaKeys?.isRunning ?? false }
+    /// Observed, so Settings shows "Working" as soon as the tap starts (the tap itself isn't observed).
+    private(set) var mediaKeysActive = false
 
     func setBlockAppleMusic(_ on: Bool) {
         settings.blockAppleMusic = on
@@ -333,6 +400,7 @@ final class AppModel {
 
     private func themeDidChange() {
         theme = ResolvedTheme(themes.current)
+        followSpectrum()
         applyAppearance()
         loadThemeImages(themes.current)
     }
@@ -384,16 +452,24 @@ final class AppModel {
             _ = player.state
             _ = player.clock
             _ = settings.lyricsInMenuBar
+            _ = player.isLocalActive
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.nowPlaying?.update()
+                self.followSpectrum()
                 await self.trackChanged()
                 self.rescheduleLabel()
                 self.observePlayer()
             }
         }
+        followSpectrum()
         Task { await trackChanged(); rescheduleLabel() }
+    }
+
+    /// The analyser listens only while a Winamp skin shows the Mac speaker playing.
+    private func followSpectrum() {
+        spectrum.wanted = theme.isWinamp && player.isLocalActive && player.isPlaying
     }
 
     private func trackChanged() async {
@@ -417,8 +493,11 @@ final class AppModel {
     func captureMixSongs() async {
         guard let uri = player.state?.context?.uri else { return }
         let isMix = settings.mixes.contains { $0.uri == uri }
+        // Checked against Spotify itself: the Mac speaker's own state can still name the previous list for a few
+        // seconds after another one starts, and recording then put that list's songs into the wrong mix.
         guard isMix || library.wantsQueueSongs(contextURI: uri),
-              let queue = try? await api.queue(), player.state?.context?.uri == uri else { return }
+              let live = try? await api.playbackState(), live.context?.uri == uri,
+              let queue = try? await api.queue() else { return }
         let seen = [queue.currentlyPlaying].compactMap { $0 } + queue.queue
         if isMix { settings.recordMixTracks(uri: uri, tracks: seen) } else { await library.recordQueueSongs(contextURI: uri, tracks: seen) }
     }
@@ -496,7 +575,7 @@ final class AppModel {
         }
     }
 
-    var needsReauth: Bool { tokens.isLoaded && tokens.load() == nil && !settings.clientID.isEmpty }
+    var needsReauth: Bool { !usesSessionLogin && tokens.isLoaded && tokens.load() == nil && !settings.clientID.isEmpty }
 
     // MARK: Account
 
@@ -505,6 +584,11 @@ final class AppModel {
         tokens.clear()
         started = false
         settings.onboardingDone = false
+        if usesSessionLogin {
+            // The speaker's saved login is the account's login now: forget it, and stop the speaker using it.
+            try? FileManager.default.removeItem(at: GreedifyPaths.librespotSystemCache.appendingPathComponent("credentials.json"))
+            Task { await librespot.stop() }
+        }
     }
 
     func reset() async {

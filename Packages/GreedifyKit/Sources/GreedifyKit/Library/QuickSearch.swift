@@ -9,11 +9,11 @@ public enum QuickSearchResult: Identifiable, Hashable, Sendable {
 
     public var id: String { item.uri }
 
-    /// Name, kind line, cover and play request, as a quick-play item: a song plays alone, the rest as a context.
+    /// Name, kind line, cover and play request, as a quick-play item: a song plays in its album, the rest as a context.
     public var item: QuickPlayItem {
         switch self {
         case .song(let t):
-            QuickPlayItem(uri: t.uri, name: t.name, subtitle: t.artistLine, images: t.album?.images ?? [])
+            QuickPlayItem(uri: t.uri, name: t.name, subtitle: t.artistLine, images: t.album?.images ?? [], albumURI: t.album?.uri)
         case .artist(let a):
             QuickPlayItem(uri: a.uri, name: a.name, subtitle: "Artist", images: a.images ?? [])
         case .album(let a):

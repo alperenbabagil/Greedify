@@ -70,6 +70,20 @@ struct ModelsTests {
         #expect(PlayRequest.songs(["a", "b"], clicked: "b") == .tracks(["a", "b"], startingAt: "b"))
     }
 
+    @Test func aSongWithoutAContextPlaysInItsAlbum() {
+        // librespot 0.8 rejects a `uris` play (403 "Restriction violated"), so a search result starts in its album.
+        let album = AlbumRef(id: "al", name: "Album", uri: "spotify:album:al", images: [])
+        let song = Track(id: "t", name: "Song", uri: "spotify:track:t", durationMs: 1, artists: [], album: album)
+        #expect(PlayRequest.song(song, in: ["spotify:track:x", song.uri]) == .context("spotify:album:al", startingAt: song.uri))
+        // No album known: the list, as before.
+        let bare = Track(id: "t", name: "Song", uri: "spotify:track:t", durationMs: 1, artists: [], album: nil)
+        #expect(PlayRequest.song(bare, in: ["a", bare.uri]) == .songs(["a", bare.uri], clicked: bare.uri))
+        // An episode's "album" is its show, and a show context starts its oldest unplayed episode: never that.
+        var episode = song
+        episode.kind = .episode
+        #expect(PlayRequest.song(episode, in: [episode.uri]) == .songs([episode.uri], clicked: episode.uri))
+    }
+
     @Test func editablePlaylist() throws {
         let p = try SpotifyJSON.decoder.decode(Playlist.self, from: Data(Fixture.playlistJSON(owner: "me").utf8))
         #expect(p.isEditable(by: "me"))

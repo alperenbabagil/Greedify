@@ -13,6 +13,14 @@ public enum LibrespotEvent: Equatable, Sendable {
     case volume(percent: Int)
     case shuffle(Bool)
     case repeatMode(RepeatMode)
+    /// The speaker's session to Spotify closed. librespot keeps playing the song it has, but Spotify can't reach it
+    /// until it logs in again (`speakerReady`). Not from librespot's events: Greedify reads it from librespot's log.
+    case sessionLost
+    /// Greedify replaced or lost the speaker process, so its music stopped. `resume`: it went unexpectedly (its
+    /// session to Spotify closed, it crashed) and playback should continue on the next one. Not from librespot.
+    case speakerLost(resume: Bool)
+    /// A speaker logged in to Spotify. Not from librespot's events: Greedify reads it from librespot's log.
+    case speakerReady
     /// Anything else (loading, preloading, end_of_track, an episode…), by its librespot name.
     case other(String)
 

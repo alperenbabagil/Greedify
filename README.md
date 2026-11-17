@@ -6,7 +6,7 @@
 
 <p align="center">
   A small, native Spotify client for macOS that lives in your menu bar.<br>
-  SwiftUI on top of the Spotify Web API, with audio from a bundled <a href="https://github.com/librespot-org/librespot">librespot</a>.
+  SwiftUI on top of Spotify's own backend, with audio from a bundled <a href="https://github.com/librespot-org/librespot">librespot</a>. One login, no developer app.
 </p>
 
 <p align="center">
@@ -79,20 +79,21 @@ Grab `Greedify-<version>.zip` from the [latest release](../../releases/latest). 
 xattr -dr com.apple.quarantine /Applications/Greedify.app
 ```
 
-Then follow [Setting up](#setting-up). You still need your own Spotify developer app; it takes two minutes.
+Then follow [Setting up](#setting-up): it's one Spotify login.
 
 ## Requirements
 
 - macOS 15 or later
-- A **Spotify Premium** account (the Web API only controls playback for Premium accounts)
-- Your own **Spotify developer app** (free, takes two minutes, see below)
-- To build: Xcode 27 (what it's developed with), [Homebrew](https://brew.sh), `librespot` and `xcodegen`
+- A **Spotify Premium** account (librespot plays only for Premium accounts)
+- To build: Xcode 27 (what it's developed with), [Homebrew](https://brew.sh), `librespot`, `xcodegen` and Rust (through `rustup`)
 
 ## Building
 
 ```bash
-brew install librespot xcodegen
+brew install librespot xcodegen rustup && rustup default stable
 ```
+
+Rust builds `greedify-token`, a small helper the app build bundles automatically (see [How it talks to Spotify](#how-it-talks-to-spotify)).
 
 It builds signed ad-hoc out of the box. If you'll rebuild often, sign with your own Apple Development certificate instead: a stable identity keeps the Keychain and Accessibility permissions from resetting on every build. Copy `Local.xcconfig.example` to `Local.xcconfig` (git-ignored) and put your team ID in it; this lists your certificates and their team IDs:
 
@@ -108,17 +109,28 @@ That builds a Release copy and installs it to `/Applications`. Always run the in
 
 ## Setting up
 
-Greedify talks to Spotify through **your own** developer app, so you never share credentials with anyone. The setup window walks you through it on first launch:
+The setup window opens on first launch:
 
-1. Create an app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard):
-   - Redirect URI: `greedify://callback`
-   - API: Web API
-   - Under **User Management**, add the email of your Spotify account
-2. Paste the app's **Client ID** into Greedify and log in.
-3. Connect the Mac as a speaker (your browser opens once for librespot's login).
-4. Optionally allow Accessibility so the media keys control Spotify.
+1. **Log in to Spotify.** Your browser opens Spotify's login once. That login is librespot's, which makes the Mac a Spotify Connect speaker, and Greedify uses the same session for everything else.
+2. Optionally allow Accessibility so the media keys control Spotify.
+3. Choose whether Greedify starts when you log in.
 
-Spotify apps in development mode have per-endpoint daily quotas. Greedify caches aggressively and slows its polling when nothing plays, so normal use stays well inside them.
+**Log Out** in Settings forgets that login.
+
+## How it talks to Spotify
+
+Greedify used to need your own Spotify developer app for the Web API. Since 2026 a developer app in development mode serves at most five users and has tight per-endpoint quotas, and the Web API answers every request made with librespot's token with "rate limit exceeded" (that token's quota is shared by every librespot user). So Greedify now talks to Spotify's own backend, the services Spotify's apps use, with librespot's session:
+
+- **`greedify-token`** (Rust, built on librespot's libraries) opens a session from librespot's saved login and prints a token, which lasts an hour.
+- **Playback** goes through Spotify Connect: Greedify joins as a hidden device that can't play, reads the player and your devices, and sends play, pause, seek, volume and the rest to the speaker.
+- **Your library, playlists, likes and song details** come from Spotify's internal playlist, collection and metadata services.
+- **Search and podcast episodes** come from Pathfinder, the GraphQL service Spotify's apps use. It answers only Spotify's own User-Agent, so Greedify sends that one.
+
+No development-mode limits apply: search isn't capped at 10 results, artists' popular songs and Daily Mixes can be read, and there are no daily quotas.
+
+Know what you're opting into: none of these services are public or documented, so Spotify can change them without notice, and Spotify's terms don't allow unofficial clients. librespot already relied on that for audio; Greedify now relies on it for everything, and presents itself as Spotify's app to Pathfinder. It's your account, so use it at your own risk.
+
+A build without Rust (no `greedify-token` in the bundle) falls back to the old way: your own developer app, set up in the same window.
 
 ## Development
 
@@ -144,14 +156,15 @@ scripts/package.sh
 
 The code is split in two:
 
-- **`Packages/GreedifyKit`**: everything testable, covered by Swift Testing. The Web API client (PKCE, retry and rate-limit back-off), the observable stores, caches, lyrics, layout rules, the librespot process and the theme engine.
+- **`Packages/GreedifyKit`**: everything testable, covered by Swift Testing. The Spotify clients (the internal-API one, `InternalSpotifyAPI`, and the older Web API one), the observable stores, caches, lyrics, layout rules, the librespot process and the theme engine.
+- **`Tools/greedify-token`**: the Rust helper that turns librespot's saved login into a session token.
 - **`App/`**: SwiftUI views and wiring only.
 
 [`CLAUDE.md`](CLAUDE.md) is the detailed engineering notebook: architecture, the Spotify API's quirks, and the lessons that keep the memory and CPU numbers where they are. To add a skin, see [`docs/adding-a-skin.md`](docs/adding-a-skin.md).
 
 ## Credits
 
-- [librespot](https://github.com/librespot-org/librespot) for the Spotify Connect speaker
+- [librespot](https://github.com/librespot-org/librespot) for the Spotify Connect speaker and, through its libraries, the session token
 - [LRCLIB](https://lrclib.net) for lyrics
 - Skins: Winamp base skin 2.91 by Nullsoft; Winamp5 Classified by Sven Kistner, Zarko Jovic, GuidoD and Wildrose-Wally
 

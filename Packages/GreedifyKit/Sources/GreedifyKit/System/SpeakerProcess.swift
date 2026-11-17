@@ -26,6 +26,10 @@ public final class SpeakerProcess {
     /// How long librespot gets to reconnect by itself after its session to Spotify closes.
     let reconnectGrace: Duration
     private var reconnectWatch: Task<Void, Never>?
+    /// True while the speaker plays: librespot then keeps playing the song it has after its session closes, so the
+    /// restart waits until this turns false (the song ended, or the player let go of it).
+    public var holdsRestart: (@MainActor () -> Bool)?
+    var holdCheckInterval: Duration = .milliseconds(200)
 
     public init(launcher: URL, environment: [String: String] = [:], restartDelay: Duration = .seconds(2),
                 reconnectGrace: Duration = .seconds(10)) {
@@ -53,7 +57,11 @@ public final class SpeakerProcess {
             let data = handle.availableData
             if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: the launcher exited
             for line in lines.feed(data) {
-                if let event = LibrespotEvent.parse(line) { sink.yield(event) }
+                if let event = LibrespotEvent.parse(line) {
+                    let fields = line.split(separator: "\t").filter { $0.hasPrefix("PLAYER_EVENT=") || $0.hasPrefix("POSITION_MS=") }
+                    librespotLog.info("event \(fields.joined(separator: " "), privacy: .public)")
+                    sink.yield(event)
+                }
             }
         }
         p.standardOutput = stdout
@@ -85,25 +93,31 @@ public final class SpeakerProcess {
         }
     }
 
-    /// librespot 0.8 re-checks its session only when something wakes its main loop, so a session Spotify closes
-    /// while the speaker is idle is never replaced and the Mac drops out of the device list. If librespot doesn't
-    /// log in again within `reconnectGrace`, it is restarted.
+    /// librespot 0.8 re-checks its session only when something wakes its main loop (a command, or a player event
+    /// such as preloading the next song 30 s before the end), so a session Spotify closes while the speaker is idle
+    /// is never replaced and the Mac drops out of the device list. If librespot doesn't log in again within
+    /// `reconnectGrace`, it is restarted, but never while it plays (`holdsRestart`).
     private func saw(_ line: SessionLine, from p: Process) {
         guard process === p else { return }
         switch line {
         case .closed:
             guard reconnectWatch == nil else { return }
+            eventSink.yield(.sessionLost)
             let grace = reconnectGrace
             reconnectWatch = Task { [weak self] in
                 try? await Task.sleep(for: grace)
+                while !Task.isCancelled, let self, self.process === p, self.holdsRestart?() == true {
+                    try? await Task.sleep(for: self.holdCheckInterval)
+                }
                 guard !Task.isCancelled, let self, self.process === p else { return }
                 self.reconnectWatch = nil
                 ErrorLog.shared.record("speaker's session closed and it didn't reconnect; restarting it", category: "librespot")
-                await self.restart()
+                await self.restart(resumePlayback: true)
             }
         case .authenticated:
             reconnectWatch?.cancel()
             reconnectWatch = nil
+            eventSink.yield(.speakerReady)
         }
     }
 
@@ -125,7 +139,9 @@ public final class SpeakerProcess {
         process?.terminate()
     }
 
-    public func restart() async {
+    /// `resumePlayback`: the speaker is being replaced unexpectedly, so the player continues on the new one.
+    public func restart(resumePlayback: Bool = false) async {
+        if process != nil { eventSink.yield(.speakerLost(resume: resumePlayback)) }
         await stop()
         delay = baseDelay
         start()
@@ -138,6 +154,7 @@ public final class SpeakerProcess {
         let ran = ContinuousClock.now - startedAt
         if ran >= Self.healthyRun { delay = baseDelay }
         if wanted {
+            eventSink.yield(.speakerLost(resume: true))
             let reason = p.terminationReason == .uncaughtSignal ? "signal \(p.terminationStatus)" : "status \(p.terminationStatus)"
             ErrorLog.shared.record("speaker exited (\(reason)) after \(ran.formatted(.units(allowed: [.minutes, .seconds], width: .narrow))); restarting in \(delay.formatted(.units(allowed: [.seconds], width: .narrow)))",
                                    category: "librespot")
