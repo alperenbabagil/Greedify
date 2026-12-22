@@ -89,7 +89,12 @@ struct QuickPlayRow: View {
         return HStack(spacing: 6) {
             if let number { Text("\(number).").monospacedDigit().frame(width: 22, alignment: .trailing) }
             Text(title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if !item.isSong, let subtitle = item.subtitle { Text(subtitle).lineLimit(1).foregroundStyle(theme.textSecondary).fixedSize() }
+            // Truncates, capped: a fixed-size subtitle ("Album · <long artist list>") made the row wider than the
+            // popover, and the scroll view centred the over-wide list, cutting every row off on both sides.
+            if !item.isSong, let subtitle = item.subtitle {
+                Text(subtitle).lineLimit(1).truncationMode(.tail).foregroundStyle(theme.textSecondary)
+                    .frame(maxWidth: 120, alignment: .trailing).fixedSize(horizontal: true, vertical: false)
+            }
         }
         .font(theme.listFont(weight: isPlaying ? .semibold : .regular))
         .foregroundStyle(ink)

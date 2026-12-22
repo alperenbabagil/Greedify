@@ -12,6 +12,9 @@ public protocol SpotifyAPI: Sendable {
     func seek(toMs: Int) async throws
     func setVolume(_ percent: Int) async throws
     func setShuffle(_ on: Bool) async throws
+    /// A play carries its shuffle and repeat modes (`PlayRequest.shuffled`, `repeatMode`), so shuffle needn't be sent
+    /// again once the list loads.
+    nonisolated var playsCarryModes: Bool { get }
     func setRepeat(_ mode: RepeatMode) async throws
     func transferPlayback(to deviceID: String, play: Bool) async throws
     func addToQueue(uri: String) async throws
@@ -51,5 +54,6 @@ public protocol SpotifyAPI: Sendable {
 }
 
 extension SpotifyAPI {
+    public nonisolated var playsCarryModes: Bool { false }
     public func topTracks(artistID: String) async throws -> [Track]? { nil }
 }

@@ -72,6 +72,7 @@ scripts/package.sh
   - The lyrics panel is drawn inside the detail column (`DetailColumn`), not as an `.inspector`: with an inspector open AppKit pinned the page's minimum to its current width, so opening the lyrics anywhere the page had to shrink for them aborted (the original 860 pt build too, e.g. lyrics off at 975 pt → on), and big resizes were refused.
   - Visible columns must fit the window (`WindowLayout` in the package, tested): the lyrics show only where the sidebar at its widest, a 340 pt page and the panel fit; the sidebar collapses under 720 pt; and sidebar (200) + page (300) fit the 520 pt minimum, so the toggle can always show it. The sidebar's visibility binding is read-only (the model decides).
   - The hosting controller uses `sizingOptions = []`, which keeps the window's `contentMinSize` at 0 (reset on every resize), so a drag is held at the minimum (520 × 720, title bar included) by `MainWindowController.windowWillResize`, and programmatic resizes by a constant `.frame(minWidth:)` on `MainWindow`'s root. No `minHeight` there: SwiftUI applies it below the title bar, so at the window's minimum the content overflowed and the player bar was cut off. `.minSize` was tried: the shown sidebar then added to the minimum (752 pt), so dragging could never reach the 720 pt collapse.
+- **A play goes straight to an idle Mac speaker, never after a transfer** (`PlayerStore.perform(namesWhatToPlay:)`). With no active device (a fresh launch, a restarted speaker), Greedify used to transfer to the Mac first; librespot was still loading the old song when the play arrived, refused it ("context is not available", 400 `COMMAND_FAILED`), and the old song played instead. Only commands that need the old playback (resume, seek, shuffle) still transfer, and a 400 right after one is retried.
 - **librespot volume runs `--volume-ctrl linear`.** Its default log scale over 60 dB took 18 dB off at 70%, so 70% sounded like 30%. Greedify sends the slider's percentage to Spotify unchanged; librespot's scale decides how loud it is.
 - **Title-bar double-click** is handled by `MainWindowController`, following `AppleActionOnDoubleClick` (zoom by default). The SwiftUI toolbar area minimized instead.
 - **Menu-bar label:**
@@ -88,7 +89,7 @@ scripts/package.sh
   - Search `limit` is at most 10, and so is `/artists/{id}/albums` (more is a 400).
   - `/artists/{id}/top-tracks` is gone: the artist page's popular songs come from one `artist:"…"` search (`LibraryStore.popularTracks`, cached a day). The name filter is fuzzy, so other artists are dropped by id; features are kept, or a page often left only 5.
   - **Never play a bare `uris` list of songs.** librespot 0.8 receives it as context `spotify:web-api`, can't resolve it ("context is not available"), and Spotify answers 403 "Restriction violated": nothing plays. A song with no context of its own (search results, an artist's popular songs, the popover's songs) plays inside its album from that song (`PlayRequest.song(_:in:)`, `QuickPlayItem.playRequest`); a popover song added before its album was kept looks it up once (`GET /tracks/{id}`). Episodes still go as `uris` (a show context would start the oldest unplayed one).
-  - librespot 0.8 loads a Web API play in list order even with shuffle on, so `PlayerStore.play` re-sends shuffle once the new track loads.
+  - librespot 0.8 loads a Web API play in list order even with shuffle on, so `PlayerStore.play` re-sends shuffle once the new track loads. Connect plays don't need it (see "Shuffle per list").
   - The `/me/library` endpoints take `uris` as a query parameter, at most 40.
   - Playlist tracks are at `/playlists/{id}/items`, and items may use `item` or `track`, so decode both.
   - `POST /me/playlists` creates a playlist.
@@ -114,7 +115,9 @@ scripts/package.sh
 | `com.alperen.greedify.debug.resize` | `"WxH"` |
 | `com.alperen.greedify.debug.zoom` | none |
 | `com.alperen.greedify.debug.route` | `liked`, `albums`, `artists`, `playlist:N`, `search:q`, `shows`, `episodes`, `show:N`, `nowplaying:album`, `nowplaying:artist` |
-| `com.alperen.greedify.debug.play` | a context URI, optionally `\|shuffle` (the header's Shuffle button) or `\|at:<track URI>` (a click on that row) |
+| `com.alperen.greedify.debug.play` | a context URI, optionally `\|shuffle` (with the list's shuffle set on) or `\|at:<track URI>` (a click on that row) |
+| `com.alperen.greedify.debug.shuffle` | `on` / `off` (the shuffle button, for the list that's playing), optionally `\|<context URI>` (the switch in that list's header) |
+| `com.alperen.greedify.debug.repeat` | `off` / `context` / `track` (the repeat button) |
 | `com.alperen.greedify.debug.lyrics` | `on` / `off` |
 | `com.alperen.greedify.debug.theme` | a theme id: `builtin.system`, `builtin.winamp-classic`, `dev.<file>.greedifytheme` |
 | `com.alperen.greedify.debug.sidebar` | none (the toolbar's sidebar button) |
@@ -179,8 +182,16 @@ Switch them off again afterwards with `defaults delete com.alperen.greedify debu
   - Every flip animates (`Animation.layoutChange`, 0.28 s): the lyrics slide, the sidebar collapses, and the player bars' groups and the page header glide between arrangements (`matchedGeometryEffect`). Nothing animates while no mode changes, so CPU stays flat.
   - Every switch has a 40 pt hysteresis (`AdaptiveLayout.hysteresis`): it flips at its threshold and flips back only 40 pt past it. Without it a drag wobbling at 720 pt toggled the sidebar, and with it the page header, back and forth.
 
-- **Popover action row:** under the transport, search, device, volume and lyrics buttons each expand their section (one at a time, a second click collapses), then Open Greedify and Quit. No settings button (⌘, in the app). The lyrics section is a 120 pt window following `lyricIndex`, with the menu-bar lyrics switch.
+- **Popover action row:** under the transport (shuffle and repeat at its two ends, hidden while an episode plays), search, device, volume and lyrics buttons each expand their section (one at a time, a second click collapses), then Open Greedify and Quit. No settings button (⌘, in the app). The lyrics section is a 120 pt window following `lyricIndex`, with the menu-bar lyrics switch.
 - **Popover search:** a field in the search section (⌘F opens it). It has its own store (`AppModel.quickSearch`, `SearchStore.quick`: songs, artists, albums and playlists, limit 5) so the window's search page is untouched. While it holds a query, `QuickSearchResults` (5 songs, then 3 of each kind; `quickResults`) replaces the device picker and the quick-play list, scrolling past 320 pt. A click plays (a song alone, the rest as a context); right-click offers "Show in Greedify" and "Add to Menu Bar". Closing the popover clears the query, so the results and their artwork go. Measured: about +2 MB with results, +1 MB per further search (artwork cache, capped).
+
+- **Shuffle per list:** every list plays shuffled unless it was switched off for that list. `PlayerStore.shuffles(_:)` answers per context URI; only the exceptions are saved (`shuffleByList` in UserDefaults). Shows default to in order.
+  - The shuffle button (`ShuffleButton`: both player bars and the popover) sets the mode and remembers it for `state.context`. The page header's Shuffle is that list's own switch (`setShuffle(_:for:)`), playing or not; it doesn't start anything. A change made on another device shows but isn't remembered.
+  - Through Connect the play itself carries the mode (`PlayRequest.shuffled` → `player_options_override.shuffling_context`; `SpotifyAPI.playsCarryModes`). Without it librespot resets shuffle on every load. With it and no song named, librespot starts at a random song.
+  - librespot doesn't report the mode it loaded with, and a speaker that just became active reports its old default late, so `PlayerStore.startedShuffle` ignores a contradicting event for 10 s after a play.
+  - Repeat isn't per list: the mode that's on goes along with the next play the same way (`PlayRequest.repeatMode`), because librespot switches it off on every load. An episode always starts with repeat off. (The Web API build doesn't carry it.)
+  - To check what librespot loaded with, append `--verbose` to `librespot-args` and kill librespot: it logs `loading with shuffle: <…>, repeat track: <…> context: <…>` (the two repeat labels are swapped: the first is repeat list).
+  - `isShuffling` is what the buttons show: before anything plays (restored at launch), the shown list's own mode.
 
 - **Menu-bar quick play:** right-clicking a playlist, mix, Liked Songs or a song offers "Add to Menu Bar". `AppSettings.quickPlay` (`QuickPlayItem`: URI, name and cover copied when added) lists them in the popover (`App/Views/Popover/QuickPlay.swift`), and a click plays one: a song alone (`.tracks`), anything else as a context. Rows reorder by dragging (`QuickPlayDrop` moves the row live as it passes others) or from the context menu (Move to Top / Up / Down), through `AppSettings.moveInMenuBar(_:to:)`. The app already has a `MenuBarItem` view, hence the model's name.
 

@@ -429,9 +429,24 @@ public struct PlayRequest: Equatable, Sendable {
     public var uris: [String]?
     public var offsetURI: String?
     public var positionMs: Int?
+    /// Start the list shuffled or in order; nil leaves it to the device. Only Connect plays carry it
+    /// (`SpotifyAPI.playsCarryModes`): the Web API's have no such field.
+    public var shuffled: Bool? = nil
+    /// The repeat mode to start with, carried like `shuffled`; nil starts with repeat off.
+    public var repeatMode: RepeatMode? = nil
 
     public static func context(_ uri: String, startingAt trackURI: String? = nil) -> PlayRequest {
         PlayRequest(contextURI: uri, uris: nil, offsetURI: trackURI, positionMs: nil)
+    }
+    func shuffled(_ on: Bool) -> PlayRequest {
+        var request = self
+        request.shuffled = on
+        return request
+    }
+    func repeating(_ mode: RepeatMode) -> PlayRequest {
+        var request = self
+        request.repeatMode = mode
+        return request
     }
     /// A list of songs, started at `trackURI`. Name it whenever shuffle may be on: without an offset Spotify starts
     /// a shuffled list at a random song.

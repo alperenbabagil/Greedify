@@ -68,7 +68,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             MainActor.assumeIsolated { self?.model?.selectTheme(id) }
         }
         center.addObserver(forName: .init("com.alperen.greedify.debug.play"), object: nil, queue: .main) { [weak self] note in
-            // object: "<context uri>", "<context uri>|shuffle" (the header's Play and Shuffle buttons) or
+            // object: "<context uri>", "<context uri>|shuffle" (the header's Play; Play with shuffle set on) or
             // "<context uri>|at:<track uri>" (a click on that song's row)
             let parts = (note.object as? String)?.split(separator: "|").map(String.init) ?? []
             MainActor.assumeIsolated {
@@ -76,6 +76,24 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 let shuffled = parts.dropFirst().first == "shuffle"
                 let start = parts.dropFirst().first { $0.hasPrefix("at:") }.map { String($0.dropFirst(3)) }
                 Task { await player.play(.context(uri, startingAt: start), shuffled: shuffled ? true : nil) }
+            }
+        }
+        center.addObserver(forName: .init("com.alperen.greedify.debug.shuffle"), object: nil, queue: .main) { [weak self] note in
+            // object: "on" / "off" (the shuffle button, for the list that's playing), optionally "|<context uri>" (the
+            // switch in that list's header)
+            let parts = (note.object as? String)?.split(separator: "|").map(String.init) ?? []
+            let on = parts.first == "on"
+            MainActor.assumeIsolated {
+                guard let player = self?.model?.player else { return }
+                Task { if parts.count > 1 { await player.setShuffle(on, for: parts[1]) } else { await player.setShuffle(on) } }
+            }
+        }
+        center.addObserver(forName: .init("com.alperen.greedify.debug.repeat"), object: nil, queue: .main) { [weak self] note in
+            // object: "off", "context" or "track" — the repeat button
+            guard let mode = (note.object as? String).flatMap(RepeatMode.init) else { return }
+            MainActor.assumeIsolated {
+                guard let player = self?.model?.player else { return }
+                Task { await player.setRepeat(mode) }
             }
         }
         center.addObserver(forName: .init("com.alperen.greedify.debug.zoom"), object: nil, queue: .main) { [weak self] _ in

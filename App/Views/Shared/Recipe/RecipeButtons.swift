@@ -72,11 +72,13 @@ struct RecipeButtonStyle: ButtonStyle {
 struct RecipeLabelButtonStyle: ButtonStyle {
     let spec: Style.ButtonSpec
     let fallbackGlyph: Color
+    /// A switch that's on, as in `RecipeButtonStyle`.
+    var active = false
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
         let face = (pressed ? spec.pressed?.face : nil) ?? spec.face
-        let glyph = (pressed ? spec.pressed?.glyph : nil) ?? spec.glyph
+        let glyph = (active ? spec.active : nil) ?? (pressed ? spec.pressed?.glyph : nil) ?? spec.glyph
         let shape = RecipeShape(spec: Self.labelled(spec))
         configuration.label
             .font(.system(size: 11, weight: RecipeButtonStyle.weight(spec.glyphWeight)))

@@ -125,6 +125,8 @@ final class AppModel {
     @ObservationIgnored let mainWindow = MainWindowController()
     @ObservationIgnored private var musicBlocker: MusicBlocker?
     @ObservationIgnored private var nowPlaying: NowPlayingPublisher?
+    /// now-playing.json in Application Support, for local readers such as a desk display.
+    @ObservationIgnored private let feedWriter = NowPlayingFeedWriter()
     @ObservationIgnored private var labelTask: Task<Void, Never>?
     /// A new song's "Artist – Song", shown in the menu bar until `announcementEnds`.
     @ObservationIgnored private var announcement: String?
@@ -295,6 +297,7 @@ final class AppModel {
             MainActor.assumeIsolated {
                 self?.player.saveLastPlayed() // shown, paused where it stopped, on the next launch
                 self?.librespot.stopNow() // quitting Greedify stops the music
+                self?.feedWriter.remove() // and nothing plays for the feed's readers either
             }
         })
         let ws = NSWorkspace.shared.notificationCenter
@@ -457,6 +460,7 @@ final class AppModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.nowPlaying?.update()
+                self.publishFeed()
                 self.followSpectrum()
                 await self.trackChanged()
                 self.rescheduleLabel()
@@ -485,7 +489,14 @@ final class AppModel {
         Task { await library.refreshLikes(for: [track]) }
         guard !track.isEpisode else { rescheduleLabel(); return } // LRCLIB has songs only
         let fetched = await lyricsService.lyrics(for: track)
-        if lyricsTrackID == track.id { lyrics = fetched; rescheduleLabel() }
+        if lyricsTrackID == track.id { lyrics = fetched; rescheduleLabel(); publishFeed() }
+    }
+
+    /// Rewrites now-playing.json when the player or the lyrics say something new (the writer skips clock-only changes).
+    private func publishFeed() {
+        let now = Date()
+        let info = NowPlayingInfo(state: player.state, positionMs: player.positionMs(at: now))
+        feedWriter.publish(info.map { NowPlayingFeed(info: $0, lyrics: lyrics, lyricsTrackID: lyricsTrackID, at: now) })
     }
 
     /// Spotify won't list a mix's songs, or those of someone else's playlist, but the queue shows them while it plays:

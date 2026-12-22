@@ -203,6 +203,26 @@ import Testing
         #expect((Self.command(ConnectCommand.play(request).body)["options"] as? [String: Any])?["seek_to"] as? Int == 1_250)
     }
 
+    @Test func aPlayCarriesItsShuffleMode() {
+        func override(_ shuffled: Bool?) -> [String: Any]? {
+            var request = PlayRequest.context("spotify:album:a"); request.shuffled = shuffled
+            return (Self.command(ConnectCommand.play(request).body)["options"] as? [String: Any])?["player_options_override"] as? [String: Any]
+        }
+        #expect(override(true)?["shuffling_context"] as? Bool == true)
+        #expect(override(false)?["shuffling_context"] as? Bool == false)
+        #expect(override(nil) == nil)
+    }
+
+    @Test func aPlayCarriesItsRepeatMode() {
+        func override(_ mode: RepeatMode) -> [String: Any]? {
+            (Self.command(ConnectCommand.play(.context("spotify:album:a").repeating(mode)).body)["options"] as? [String: Any])?["player_options_override"] as? [String: Any]
+        }
+        #expect(override(.off)?["repeating_context"] as? Bool == false && override(.off)?["repeating_track"] as? Bool == false)
+        #expect(override(.context)?["repeating_context"] as? Bool == true && override(.context)?["repeating_track"] as? Bool == false)
+        #expect(override(.track)?["repeating_context"] as? Bool == true && override(.track)?["repeating_track"] as? Bool == true)
+        #expect(override(.context)?["shuffling_context"] == nil)
+    }
+
     @Test func resumeIsResume() {
         #expect(Self.command(ConnectCommand.play(.resume).body)["endpoint"] as? String == "resume")
     }

@@ -114,22 +114,14 @@ struct WinampBar: View {
     private var controls: some View {
         let player = model.player
         return HStack(spacing: 8) {
-            Button { Task { await player.setShuffle(!(player.state?.shuffleState ?? false)) } } label: { Image(systemName: "shuffle") }
-                .iconLabel("Shuffle", hint: player.state?.shuffleState == true ? "Turn shuffle off" : "Turn shuffle on")
-                .accessibilityValue(Text(player.state?.shuffleState == true ? "On" : "Off"))
-                .skinnedControl(.button, active: player.state?.shuffleState == true)
+            ShuffleButton()
             // In the skin's recessed channel when it has one (Classified).
             if theme.style?.bar?.transport == .winamp {
                 if theme.style?.bar?.transportWell != nil { WinampTransport().recessed(radius: 16) } else { WinampTransport() }
             } else {
                 TransportControls()
             }
-            Button { Task { await player.setRepeat(nextRepeat(player.state?.repeatState ?? .off)) } } label: {
-                Image(systemName: player.state?.repeatState == .track ? "repeat.1" : "repeat")
-            }
-            .iconLabel("Repeat", hint: "Change repeat: off, all, one")
-            .accessibilityValue(Text(repeatValue(player.state?.repeatState)))
-            .skinnedControl(.button, active: (player.state?.repeatState ?? .off) != .off)
+            RepeatButton()
         }
     }
 
@@ -157,10 +149,6 @@ struct WinampBar: View {
         var t = theme
         t.accent = Color(theme.style?.lcd?.text ?? .white)
         return t
-    }
-
-    func nextRepeat(_ m: RepeatMode) -> RepeatMode {
-        switch m { case .off: .context; case .context: .track; case .track: .off }
     }
 }
 
@@ -245,17 +233,9 @@ struct WinampPopoverPlayer: View {
             if style?.bar?.transport == .winamp {
                 // As in the bar: shuffle, the transport in its channel when the skin has one, repeat.
                 HStack(spacing: 6) {
-                    Button { Task { await player.setShuffle(!(player.state?.shuffleState ?? false)) } } label: { Image(systemName: "shuffle") }
-                        .iconLabel("Shuffle", hint: player.state?.shuffleState == true ? "Turn shuffle off" : "Turn shuffle on")
-                        .accessibilityValue(Text(player.state?.shuffleState == true ? "On" : "Off"))
-                        .skinnedControl(.small, active: player.state?.shuffleState == true)
+                    ShuffleButton(size: .small)
                     if style?.bar?.transportWell != nil { WinampTransport().recessed(radius: 16) } else { WinampTransport() }
-                    Button { Task { await player.setRepeat(nextRepeat(player.state?.repeatState ?? .off)) } } label: {
-                        Image(systemName: player.state?.repeatState == .track ? "repeat.1" : "repeat")
-                    }
-                    .iconLabel("Repeat", hint: "Change repeat: off, all, one")
-                    .accessibilityValue(Text(repeatValue(player.state?.repeatState)))
-                    .skinnedControl(.small, active: (player.state?.repeatState ?? .off) != .off)
+                    RepeatButton(size: .small)
                 }
                 .buttonStyle(.plain)
                 .disabled(model.isOffline)
@@ -264,10 +244,6 @@ struct WinampPopoverPlayer: View {
                 TransportControls(large: true).frame(maxWidth: .infinity)
             }
         }
-    }
-
-    func nextRepeat(_ m: RepeatMode) -> RepeatMode {
-        switch m { case .off: .context; case .context: .track; case .track: .off }
     }
 }
 

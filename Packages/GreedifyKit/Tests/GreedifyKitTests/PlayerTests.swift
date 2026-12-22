@@ -87,7 +87,7 @@ struct PlayerStoreTests {
         song.albumURI = "spotify:album:al"
         let played = await store.play(song)
         #expect(played == song)
-        #expect(await api.lastPlay == .context("spotify:album:al", startingAt: "spotify:track:t1"))
+        #expect(await api.lastPlay == .context("spotify:album:al", startingAt: "spotify:track:t1").shuffled(true).repeating(.off))
         #expect(await !api.calls.contains("track(t1)"))
     }
 
@@ -97,7 +97,7 @@ struct PlayerStoreTests {
         let played = await store.play(QuickPlayItem(uri: "spotify:track:t1", name: "Song"))
         #expect(played.albumURI == "spotify:album:al-t1")      // the caller keeps it, so it's looked up once
         #expect(await api.calls.contains("track(t1)"))
-        #expect(await api.lastPlay == .context("spotify:album:al-t1", startingAt: "spotify:track:t1"))
+        #expect(await api.lastPlay == .context("spotify:album:al-t1", startingAt: "spotify:track:t1").shuffled(true).repeating(.off))
     }
 
     @Test func pauseWhenPlaying() async {
@@ -354,7 +354,7 @@ struct PlayerStoreTests {
         await api.set(state: nil)
         await store.togglePlayPause()
         #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t1",
-                                                  positionMs: 15_000))
+                                                  positionMs: 15_000, shuffled: true, repeatMode: .context))
     }
 
     /// Spotify can hand the song over paused.
@@ -582,12 +582,167 @@ struct PlayerStoreTests {
         #expect(await api.calls.filter { $0 == "shuffle(true)" }.count == 1)
     }
 
+    @Test func listsShuffleUnlessSwitchedOffAndEachRemembers() async {
+        let d = UserDefaults(suiteName: "shuffle-\(UUID().uuidString)")!
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = PlayerStore(api: api, localDeviceName: "Mac", defaults: d)
+        store.metadataDelay = .seconds(60)
+        await store.apply(.trackChanged(Self.bare))
+        await store.play(.context("spotify:playlist:p"))
+        #expect(await api.lastPlay?.shuffled == true)
+        #expect(store.isShuffling)
+        await store.setShuffle(false)                                     // the button, while p plays
+        await store.apply(.shuffle(false))
+        #expect(!store.isShuffling && !store.shuffles("spotify:playlist:p"))
+        await store.play(.context("spotify:playlist:q"))                  // another list is untouched
+        #expect(await api.lastPlay?.shuffled == true)
+        #expect(store.isShuffling)
+        await store.play(.context("spotify:playlist:p"))
+        #expect(await api.lastPlay?.shuffled == false)
+        #expect(!store.isShuffling)
+        let relaunched = PlayerStore(api: api, localDeviceName: "Mac", defaults: d)
+        #expect(!relaunched.shuffles("spotify:playlist:p") && relaunched.shuffles("spotify:playlist:q"))
+        await store.play(.context("spotify:playlist:p"), shuffled: true)  // the header's Shuffle button
+        #expect(store.shuffles("spotify:playlist:p"))
+        #expect(await api.calls.filter { $0.hasPrefix("shuffle") } == ["shuffle(false)"])   // the plays carried the rest
+    }
+
+    /// librespot switches repeat off on every load, so the play names it; its late defaults don't hide it.
+    @Test func repeatStaysOnForTheNextListButNotForAnEpisode() async {
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = localStore(api)
+        store.metadataDelay = .seconds(60)
+        await store.apply(.trackChanged(Self.bare))
+        await store.apply(.repeatMode(.context))
+        await store.play(.context("spotify:playlist:p"))
+        #expect(await api.lastPlay?.repeatMode == .context)
+        await store.apply(.repeatMode(.off))                              // the default from before the load
+        #expect(store.state?.repeatState == .context)
+        await store.setRepeat(.off)                                       // the button, right after
+        await store.apply(.repeatMode(.off))
+        #expect(store.state?.repeatState == .off)
+        await store.setRepeat(.track)
+        await store.apply(.repeatMode(.track))
+        await store.play(.episode("spotify:episode:e1", at: nil))
+        #expect(await api.lastPlay?.repeatMode == .off)
+        #expect(store.state?.repeatState == .off)
+    }
+
+    @Test func repeatSetBeforeAnythingPlaysWaitsForThePlay() async throws {
+        let d = UserDefaults(suiteName: "repeat-\(UUID().uuidString)")!
+        let list = PlaybackContext(uri: "spotify:playlist:p", type: "playlist")
+        d.set(try JSONEncoder().encode(LastPlayed(track: Fixture.track("t1"), context: list, positionMs: 0)), forKey: PlayerStore.lastPlayedKey)
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = PlayerStore(api: api, localDeviceName: "Mac", defaults: d)
+        await store.setRepeat(.context)
+        #expect(await api.calls.isEmpty)
+        #expect(store.state?.repeatState == .context)
+        await store.togglePlayPause()
+        #expect(await api.lastPlay?.repeatMode == .context)
+    }
+
+    @Test func aListsOwnSwitchActsAtOnceOnlyWhileItPlays() async {
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = localStore(api)
+        store.metadataDelay = .seconds(60)
+        await store.apply(.trackChanged(Self.bare))
+        await store.play(.context("spotify:playlist:p"))
+        await store.setShuffle(false, for: "spotify:playlist:q")
+        #expect(!store.isShuffling("spotify:playlist:q") && store.isShuffling("spotify:playlist:p"))
+        #expect(await !api.calls.contains { $0.hasPrefix("shuffle") })   // q isn't playing: p is left alone
+        await store.setShuffle(false, for: "spotify:playlist:p")
+        await store.apply(.shuffle(false))
+        #expect(await api.calls.last { $0.hasPrefix("shuffle") } == "shuffle(false)")
+        #expect(!store.isShuffling("spotify:playlist:p") && !store.isShuffling)
+    }
+
+    /// After a transfer librespot was still loading the old song and refused the play, so the old song played.
+    @Test func aPlayStartsAnIdleMacWithoutATransfer() async {
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        await api.set(devices: [mac])
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        await api.fail("play(spotify:playlist:p,nil)", with: .noActiveDevice)
+        await store.play(.context("spotify:playlist:p"))
+        let calls = await api.calls
+        #expect(calls.contains("play(spotify:playlist:p,mac)"))
+        #expect(!calls.contains { $0.hasPrefix("transfer(") })
+        #expect(store.lastError == nil)
+    }
+
+    /// librespot answers 400 while it's still loading a transferred song.
+    @Test func aCommandRefusedWhileTheTransferLoadsIsRetried() async {
+        let api = FakeSpotifyAPI()
+        await api.set(devices: [mac])
+        let store = PlayerStore(api: api, localDeviceName: "Studio Mac")
+        store.deviceWakeDelay = .zero
+        await api.fail("seek", with: .noActiveDevice)
+        await api.fail("seek", with: .http(status: 400, message: ""))
+        await store.seek(toMs: 5_000)
+        #expect(await api.calls.filter { $0 == "seek(5000)" }.count == 3)
+        #expect(store.lastError == nil)
+    }
+
+    @Test func aShowsEpisodesKeepTheirOrder() async {
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = localStore(api)
+        #expect(!store.shuffles("spotify:show:s"))
+        await store.play(.context("spotify:show:s"))
+        #expect(await api.lastPlay?.shuffled == false)
+    }
+
+    /// A speaker that becomes active reports its defaults, sometimes after the play was accepted.
+    @Test func theSpeakersDefaultsDoNotHideTheStartedShuffle() async {
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = localStore(api, clock: clock)
+        store.metadataDelay = .seconds(60)
+        await store.apply(.trackChanged(Self.bare))
+        await store.play(.context("spotify:playlist:p"))
+        await store.apply(.shuffle(false))
+        #expect(store.isShuffling)
+        clock.date = clock.date.addingTimeInterval(11)
+        await store.apply(.shuffle(false))                                // later: someone switched it off
+        #expect(!store.isShuffling)
+        #expect(store.shuffles("spotify:playlist:p"))                     // elsewhere, so not remembered
+    }
+
+    @Test func aRestoredListShowsAndStartsWithItsShuffle() async throws {
+        let d = UserDefaults(suiteName: "shuffle-\(UUID().uuidString)")!
+        let list = PlaybackContext(uri: "spotify:playlist:p", type: "playlist")
+        d.set(try JSONEncoder().encode(LastPlayed(track: Fixture.track("t1"), context: list, positionMs: 9_000)),
+              forKey: PlayerStore.lastPlayedKey)
+        let api = FakeSpotifyAPI(playsCarryModes: true)
+        let store = PlayerStore(api: api, localDeviceName: "Mac", defaults: d)
+        #expect(store.isShuffling)
+        await store.setShuffle(false)
+        #expect(!store.isShuffling && !store.shuffles("spotify:playlist:p"))
+        #expect(await api.calls.isEmpty)                                  // nothing loaded yet: nothing to send
+        await store.togglePlayPause()
+        #expect(await api.lastPlay == PlayRequest(contextURI: "spotify:playlist:p", uris: nil, offsetURI: "spotify:track:t1",
+                                                  positionMs: 9_000, shuffled: false, repeatMode: .off))
+    }
+
+    /// Through the Web API a play can't say "in order", so a shuffle left on by the last list is switched off after.
+    @Test func aListInOrderSwitchesOffTheLastListsShuffle() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = localStore(api, clock: clock)
+        store.metadataDelay = .seconds(60)
+        await store.apply(.trackChanged(Self.bare))
+        await store.play(.context("spotify:playlist:p"), shuffled: false)
+        clock.date = clock.date.addingTimeInterval(11)
+        await store.apply(.shuffle(true))                                 // from the phone, say
+        await store.play(.context("spotify:playlist:p", startingAt: "spotify:track:t2"))
+        await store.apply(.trackChanged(Fixture.track("t2")))
+        #expect(await api.calls.last == "shuffle(false)")
+    }
+
     @Test func playWithShuffleOffDoesNotShuffle() async {
         let api = FakeSpotifyAPI()
         let store = localStore(api)
         await store.apply(.trackChanged(Self.bare))
         await store.metadataTask?.value
-        await store.play(.context("spotify:playlist:p", startingAt: "spotify:track:t2"))
+        await store.play(.context("spotify:playlist:p", startingAt: "spotify:track:t2"), shuffled: false)
         await store.apply(.trackChanged(Fixture.track("t2")))
         #expect(await !api.calls.contains { $0.hasPrefix("shuffle") })
     }
@@ -684,7 +839,7 @@ struct PlayerStoreTests {
         await store.play(.episode("spotify:episode:e1", at: 120_000))
         await store.apply(.trackChanged(Self.episode("e1", show: false)))
         #expect(await !api.calls.contains("shuffle(true)"))
-        #expect(await api.lastPlay == .episode("spotify:episode:e1", at: 120_000))
+        #expect(await api.lastPlay == .episode("spotify:episode:e1", at: 120_000).repeating(.off))
     }
 
     @Test func aRestoredEpisodeResumesWhereItStopped() async throws {
@@ -940,7 +1095,7 @@ struct PlayerStoreTests {
         let store = PlayerStore(api: api, localDeviceName: "Studio Mac", defaults: defaults)
         await store.togglePlayPause()
         let calls = await api.calls
-        #expect(calls.contains("transfer(mac,false)"))
+        #expect(!calls.contains("transfer(mac,false)"))              // the play itself starts the idle Mac
         #expect(calls.contains("play(spotify:playlist:p,mac)"))
         let request = await api.lastPlay
         #expect(request?.offsetURI == "spotify:track:t1")

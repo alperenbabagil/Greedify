@@ -76,6 +76,41 @@ struct ProgressBar: View {
     }
 }
 
+/// Shuffle for the list that's playing, which remembers it (`PlayerStore.setShuffle`): lit while on.
+struct ShuffleButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    var size: SkinControlSize = .button
+
+    var body: some View {
+        let player = model.player
+        let on = player.isShuffling
+        Button { Task { await player.setShuffle(!on) } } label: { Image(systemName: "shuffle") }
+            .foregroundStyle(on ? theme.accent : theme.textSecondary)
+            .iconLabel("Shuffle", hint: on ? "Turn shuffle off" : "Turn shuffle on")
+            .accessibilityValue(Text(on ? "On" : "Off"))
+            .skinnedControl(size, active: on)
+    }
+}
+
+/// Repeat: a click goes from off to the list to the one song. Lit while on.
+struct RepeatButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    var size: SkinControlSize = .button
+
+    var body: some View {
+        let player = model.player
+        let mode = player.state?.repeatState ?? .off
+        let next: RepeatMode = switch mode { case .off: .context; case .context: .track; case .track: .off }
+        Button { Task { await player.setRepeat(next) } } label: { Image(systemName: mode == .track ? "repeat.1" : "repeat") }
+            .foregroundStyle(mode == .off ? theme.textSecondary : theme.accent)
+            .iconLabel("Repeat", hint: "Change repeat: off, all, one")
+            .accessibilityValue(Text(repeatValue(mode)))
+            .skinnedControl(size, active: mode != .off)
+    }
+}
+
 /// Previous / play-pause / next.
 struct TransportControls: View {
     @Environment(AppModel.self) private var model

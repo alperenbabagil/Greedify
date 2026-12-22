@@ -94,6 +94,14 @@ struct PopoverView: View {
                     }
                     ProgressBar()
                     TransportControls(large: true).frame(maxWidth: .infinity)
+                        // Either side of the transport, as in the player bar. Not for an episode: it has nothing to
+                        // shuffle, and its two extra buttons need the room.
+                        .overlay {
+                            if player.track?.isEpisode != true {
+                                HStack { ShuffleButton(); Spacer(); RepeatButton() }
+                                    .font(.system(size: 15)).buttonStyle(.plain).disabled(model.isOffline)
+                            }
+                        }
                 }
                 ThemedDivider()
                 actionRow

@@ -1,7 +1,7 @@
 import GreedifyKit
 import SwiftUI
 
-/// Big artwork, title, meta line and Play / Shuffle buttons (mockup header).
+/// Big artwork, title, meta line, the Play button and the list's shuffle switch (mockup header).
 struct DetailHeader: View {
     @Environment(\.theme) private var theme
     @Environment(AppModel.self) private var model
@@ -11,8 +11,6 @@ struct DetailHeader: View {
     let meta: String
     let playURI: String?
     var note: String?
-    /// The list's songs, so Shuffle can start on a random one rather than always the first.
-    var trackURIs: [String] = []
 
     var body: some View {
         AdaptiveHeader { size in
@@ -27,10 +25,11 @@ struct DetailHeader: View {
                 HStack(spacing: 10) {
                     Button { Task { await model.player.play(.context(playURI)) } } label: { Label("Play", systemImage: "play.fill") }
                         .themedButton(.primary)
-                    Button {
-                        Task { await model.player.play(.context(playURI, startingAt: trackURIs.randomElement()), shuffled: true) }
-                    } label: { Label("Shuffle", systemImage: "shuffle") }
-                        .themedButton(.secondary)
+                    let shuffling = model.player.isShuffling(playURI)
+                    Button { Task { await model.player.setShuffle(!shuffling, for: playURI) } } label: { Label("Shuffle", systemImage: "shuffle") }
+                        .themedButton(.secondary, active: shuffling)
+                        .hoverHelp(shuffling ? "Turn shuffle off for this list" : "Turn shuffle on for this list")
+                        .accessibilityValue(Text(shuffling ? "On" : "Off"))
                 }
                 .padding(.top, theme.isStripHeader ? 4 : 10)
             }
@@ -115,8 +114,7 @@ struct PlaylistView: View {
         PageScrollView {
             DetailHeader(images: current.images, kind: editable ? "Your playlist" : "Playlist", title: current.name,
                          meta: "\(current.trackCount) songs, \(formatDuration(tracks.reduce(0) { $0 + $1.durationMs }))",
-                         playURI: current.uri, note: editable || loading ? nil : note(shown: tracks.count, total: current.trackCount),
-                         trackURIs: tracks.map(\.uri))
+                         playURI: current.uri, note: editable || loading ? nil : note(shown: tracks.count, total: current.trackCount))
             // While empty and loading, the page area shows the waiting overlay (WaitingOverlay).
             TrackTable(tracks: tracks, context: TrackListContext(contextURI: current.uri, editablePlaylist: editable ? current : nil,
                                                                 fallbackImages: current.images))
@@ -147,7 +145,7 @@ struct LikedSongsView: View {
         let collection = library.user.map { "spotify:user:\($0.id):collection" }
         PageScrollView {
             DetailHeader(images: [], kind: "Library", title: "Liked Songs", meta: "\(library.likedTotal) songs",
-                         playURI: collection, trackURIs: library.likedTracks.map(\.uri))
+                         playURI: collection)
             // The whole collection, not the loaded rows: shuffle then covers every liked song.
             TrackTable(tracks: library.likedTracks, context: TrackListContext(contextURI: collection)) {
                 Task { await library.loadMoreLiked() }
@@ -174,8 +172,7 @@ struct MixView: View {
                              : "\(tracks.count) songs, \(formatDuration(tracks.reduce(0) { $0 + $1.durationMs }))",
                          playURI: mix.uri,
                          note: tracks.isEmpty ? "Spotify doesn't let apps list a mix's songs. Play it once and they'll show up here."
-                             : freshness,
-                         trackURIs: tracks.map(\.uri))
+                             : freshness)
             if outdated && playing && !refreshFailed {
                 // The saved songs are about to be replaced from the queue: rows swapping under the pointer made
                 // a click play a different song. Wait for the fresh list instead.
@@ -216,8 +213,7 @@ struct AlbumView: View {
     var body: some View {
         PageScrollView {
             DetailHeader(images: album.images, kind: "Album", title: album.name,
-                         meta: album.artists.map(\.name).joined(separator: ", "), playURI: album.uri,
-                         trackURIs: tracks.map(\.uri))
+                         meta: album.artists.map(\.name).joined(separator: ", "), playURI: album.uri)
             TrackTable(tracks: tracks, context: TrackListContext(contextURI: album.uri, fallbackImages: album.images))
                 .padding(.horizontal, 20)
         }
@@ -296,8 +292,7 @@ struct ArtistView: View {
     var body: some View {
         PageScrollView {
             DetailHeader(images: artist.images ?? photo ?? [], kind: "Artist", title: artist.name,
-                         meta: "\(total ?? albums.count) releases", playURI: artist.uri,
-                         trackURIs: popular.map(\.uri))
+                         meta: "\(total ?? albums.count) releases", playURI: artist.uri)
             if !popular.isEmpty {
                 Text("Popular").themedFont(.title).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28)
                 TrackTable(tracks: popular, context: TrackListContext(contextURI: nil)).padding(.horizontal, 20)

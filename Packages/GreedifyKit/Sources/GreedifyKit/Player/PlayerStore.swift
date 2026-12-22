@@ -121,6 +121,7 @@ public final class PlayerStore {
     public init(api: SpotifyAPI, localDeviceName: String, defaults: UserDefaults? = nil,
                 now: @escaping @Sendable () -> Date = Date.init) {
         self.api = api; self.localDeviceName = localDeviceName; self.defaults = defaults; self.now = now
+        shuffleByList = defaults?.dictionary(forKey: Self.shuffleByListKey) as? [String: Bool] ?? [:]
         restoreLastPlayed()
     }
 
@@ -316,9 +317,12 @@ public final class PlayerStore {
             showVolume(percent)
         case .shuffle(let on):
             guard reattach == nil else { return } // a held speaker's new session reports its defaults
+            // A speaker that just became active reports its defaults too, before it loads the list it was given.
+            if let startedShuffle, startedShuffle.on != on, now() < startedShuffle.until { return }
             state = state?.replacing(shuffle: on)
         case .repeatMode(let mode):
             guard reattach == nil else { return }
+            if let startedRepeat, startedRepeat.mode != mode, now() < startedRepeat.until { return } // as for shuffle
             state = state?.replacing(repeatMode: mode)
         case .other("end_of_track"):
             guard reattach == .inPlace else { return }
@@ -519,13 +523,22 @@ public final class PlayerStore {
     // MARK: Commands
 
     /// Runs a command, then re-polls. `NO_ACTIVE_DEVICE` moves playback to the Mac (paused) and retries once there.
-    func perform(_ command: @escaping @Sendable (String?) async throws -> Void) async {
+    /// `namesWhatToPlay`: a play of a given list or song is sent straight to the Mac instead, which starts it from
+    /// idle. After a transfer librespot is still loading the old song when the play arrives: it refused the play
+    /// ("context is not available", a 400) and the old song played on.
+    func perform(namesWhatToPlay: Bool = false, _ command: @escaping @Sendable (String?) async throws -> Void) async {
         cancelResume() // the user's command wins over picking up after a speaker restart
         do {
             try await command(nil)
         } catch SpotifyError.noActiveDevice {
             do {
                 guard let id = try await localDeviceIDRestartingSpeaker() else { record(.noActiveDevice); return }
+                if namesWhatToPlay {
+                    do { try await command(id); if !isLocalActive { await refresh() }; return }
+                    catch let error as SpotifyError where Self.isNotReady(error) {
+                        ErrorLog.shared.note("the idle speaker refused a play (\(error)); transferring to it first")
+                    }
+                }
                 try await api.transferPlayback(to: id, play: false)
                 try await afterTransfer { try await command(id) }
             } catch let e as SpotifyError { record(e) } catch { ErrorLog.shared.record("command after transfer: \(error)", category: "player") }
@@ -542,12 +555,20 @@ public final class PlayerStore {
     var deviceWakeDelay: Duration = .milliseconds(500)
 
     /// Runs a command sent right after a transfer. Spotify answers 403 "Restriction violated" (or 404 "no active
-    /// device") until the new device has taken over, so a rejection is retried twice.
+    /// device") until the new device has taken over, and librespot 400 while it loads the transferred song, so a
+    /// rejection is retried twice.
     private func afterTransfer(_ command: () async throws -> Void) async throws {
         for attempt in 0..<3 {
             do { return try await command() }
-            catch SpotifyError.forbidden where attempt < 2 { try? await Task.sleep(for: deviceWakeDelay) }
-            catch SpotifyError.noActiveDevice where attempt < 2 { try? await Task.sleep(for: deviceWakeDelay) }
+            catch let error as SpotifyError where attempt < 2 && Self.isNotReady(error) { try? await Task.sleep(for: deviceWakeDelay) }
+        }
+    }
+
+    /// A device's answers while it isn't ready for commands yet.
+    private static func isNotReady(_ error: SpotifyError) -> Bool {
+        switch error {
+        case .forbidden, .noActiveDevice, .http(status: 400, _): true
+        default: false
         }
     }
 
@@ -607,13 +628,14 @@ public final class PlayerStore {
             if wasLocal { confirmLocalPause() }
         } else {
             clock.setPlaying(true, at: now())
-            let fallback = lastContextURI
-            await perform { [api] device in
+            let fallback = lastContextURI.map { PlayRequest.context($0).shuffled(shuffles($0)).repeating(repeatMode) }
+            await perform { [api, weak self] device in
                 if let device {
                     // Resume where Spotify left off; only restart the last context if there's nothing to resume.
                     do { try await api.play(.resume, deviceID: device) }
                     catch let error as SpotifyError where error != .noActiveDevice && fallback != nil {
-                        try await api.play(.context(fallback!), deviceID: device)
+                        try await api.play(fallback!, deviceID: device)
+                        await self?.showStartedModes(shuffle: fallback!.shuffled!, repeatMode: fallback!.repeatMode!)
                     }
                 } else {
                     try await api.play(.resume, deviceID: nil)
@@ -646,12 +668,16 @@ public final class PlayerStore {
     private func playRestored(_ track: Track) async {
         let position = clock.positionMs(at: now())
         let context = state?.context?.uri
+        let shuffle = isShuffling
+        let repeatMode = track.isEpisode ? .off : self.repeatMode
+        if context != nil { resendShuffle(shuffle, startingAt: track.uri) }
         clock.setPlaying(true, at: now())
-        await perform { [api] device in
+        await perform(namesWhatToPlay: true) { [api, weak self] device in
             if let context {
                 do {
-                    try await api.play(PlayRequest(contextURI: context, uris: nil, offsetURI: track.uri, positionMs: position),
-                                       deviceID: device)
+                    try await api.play(PlayRequest(contextURI: context, uris: nil, offsetURI: track.uri, positionMs: position,
+                                                   shuffled: shuffle, repeatMode: repeatMode), deviceID: device)
+                    await self?.showStartedModes(shuffle: shuffle, repeatMode: repeatMode)
                     return
                 } catch let error as SpotifyError where error != .noActiveDevice {
                     // e.g. an artist context can't start at a given track: play the track alone
@@ -730,18 +756,70 @@ public final class PlayerStore {
         if holdsSpeaker { reattachVolume = percent; showVolume(percent); return }
         await perform { [api] _ in try await api.setVolume(percent) }
     }
+    /// The shuffle button: also remembered for the list that's playing.
     public func setShuffle(_ on: Bool) async {
+        if let list = state?.context?.uri { rememberShuffle(on, for: list) }
+        startedShuffle = nil
+        // Nothing loaded anywhere yet: play starts the list this way.
+        if isRestored { state = state?.replacing(shuffle: on); return }
         if holdsSpeaker { reattachModes?.shuffle = on; state = state?.replacing(shuffle: on); return }
-        await perform { [api] _ in try await api.setShuffle(on) }
+        await sendShuffle(on)
     }
+    private func sendShuffle(_ on: Bool) async { await perform { [api] _ in try await api.setShuffle(on) } }
     public func setRepeat(_ mode: RepeatMode) async {
+        startedRepeat = nil
+        // Nothing loaded anywhere yet: the play carries it.
+        if isRestored, api.playsCarryModes { state = state?.replacing(repeatMode: mode); return }
         if holdsSpeaker { reattachModes?.repeatMode = mode; state = state?.replacing(repeatMode: mode); return }
         await perform { [api] _ in try await api.setRepeat(mode) }
     }
 
-    /// Starts a list. With shuffle on (or `shuffled`), shuffle is sent again once the list has loaded: librespot 0.8
-    /// loads a Web API play in list order even while shuffling, and re-sending reshuffles it after the playing track.
-    /// Sent together with the play, Spotify may run the two in either order.
+    // MARK: Shuffle, per list
+
+    /// The lists whose shuffle was switched away from the default, by URI.
+    private var shuffleByList: [String: Bool] = [:] {
+        didSet { defaults?.set(shuffleByList, forKey: Self.shuffleByListKey) }
+    }
+    static let shuffleByListKey = "shuffleByList"
+
+    /// Lists shuffle unless switched off; a show's episodes keep their order.
+    private static func shufflesByDefault(_ uri: String) -> Bool {
+        !uri.hasPrefix("spotify:show:") && !uri.hasPrefix("spotify:episode:")
+    }
+
+    /// Whether the list `uri` plays shuffled: as last set for it, else on.
+    public func shuffles(_ uri: String) -> Bool { shuffleByList[uri] ?? Self.shufflesByDefault(uri) }
+
+    private func rememberShuffle(_ on: Bool, for uri: String) {
+        shuffleByList[uri] = on == Self.shufflesByDefault(uri) ? nil : on
+    }
+
+    /// What a list's own switch (its page header) shows: the player's mode while it's the one playing.
+    public func isShuffling(_ list: String) -> Bool { state?.context?.uri == list ? isShuffling : shuffles(list) }
+
+    /// The list's own switch: at once when it's the one playing, else from its next play.
+    public func setShuffle(_ on: Bool, for list: String) async {
+        if state?.context?.uri == list { await setShuffle(on) } else { rememberShuffle(on, for: list) }
+    }
+
+    /// What the shuffle button shows: the player's mode, or before anything plays, how the shown list will play.
+    public var isShuffling: Bool { state?.shuffleState ?? state?.context.map { shuffles($0.uri) } ?? false }
+
+    /// The mode a list was just started with. librespot doesn't report it, only (late) the defaults it had before.
+    private var startedShuffle: (on: Bool, until: Date)?
+
+    private var startedRepeat: (mode: RepeatMode, until: Date)?
+
+    private func showStartedModes(shuffle: Bool?, repeatMode: RepeatMode) {
+        let until = now().addingTimeInterval(10)
+        if let shuffle { startedShuffle = (shuffle, until) }
+        startedRepeat = (repeatMode, until)
+        state = state?.replacing(shuffle: shuffle, repeatMode: repeatMode)
+    }
+
+    /// Repeat isn't kept per list: the next list starts with the mode that's on.
+    private var repeatMode: RepeatMode { state?.repeatState ?? .off }
+
     /// The song clicked on its own (it plays inside its album): that song was chosen, not the album. Nil when a
     /// list was played.
     public private(set) var chosenSongURI: String? {
@@ -752,6 +830,7 @@ public final class PlayerStore {
     /// Whether `uri` is the list being played because it was chosen (not just the album around a clicked song).
     public func isPlayingList(_ uri: String) -> Bool { lastContextURI == uri && chosenSongURI == nil }
 
+    /// Starts a list the way it was last played, shuffled unless switched off; `shuffled` sets (and remembers) it.
     /// `song`: the song clicked on its own, played inside `request`'s album.
     public func play(_ request: PlayRequest, shuffled: Bool? = nil, song: String? = nil) async {
         log.info("play \(request.contextURI ?? request.uris?.first ?? "?", privacy: .public) from \(request.offsetURI ?? "start", privacy: .public)")
@@ -762,14 +841,18 @@ public final class PlayerStore {
         let isEpisode = request.uris?.first?.hasPrefix("spotify:episode:") == true
         // Its follower rides in the request: nothing to queue after it.
         if isEpisode, let uris = request.uris, uris.count > 1, let id = uris[0].split(separator: ":").last { queuedAfter = String(id) }
-        let shuffle = !isEpisode && (shuffled ?? state?.shuffleState ?? false)
-        let onMac = isLocalActive || activeDevice == nil || activeDevice?.name == localDeviceName
-        pendingReshuffle = shuffle && onMac
-            ? PendingReshuffle(startTrackID: request.offsetURI.flatMap { Self.trackID(fromURI: $0) }, until: now().addingTimeInterval(10))
-            : nil
+        let hasMode = newList && !isEpisode
+        if let shuffled, let list = request.contextURI { rememberShuffle(shuffled, for: list) }
+        let shuffle = shuffled ?? request.contextURI.map(shuffles) ?? state?.shuffleState ?? false
+        // An episode plays once: repeating the list would loop it and its follower.
+        let repeatMode = isEpisode ? .off : self.repeatMode
+        let request = !newList ? request : hasMode ? request.shuffled(shuffle).repeating(repeatMode) : request.repeating(repeatMode)
+        pendingReshuffle = nil
+        let resendLater = hasMode && resendShuffle(shuffle, startingAt: request.offsetURI)
         beginStartingPlayback()
         let failures = commandFailures
-        await perform { [api] device in try await api.play(request, deviceID: device) }
+        await perform(namesWhatToPlay: newList) { [api] device in try await api.play(request, deviceID: device) }
+        if newList, commandFailures == failures { showStartedModes(shuffle: hasMode ? shuffle : nil, repeatMode: repeatMode) }
         // The list is known now: the Mac speaker's events never carry it, and the poll that would comes seconds later
         // (meanwhile a mix's song capture and the window's now-playing page read it).
         if newList, commandFailures == failures, let s = state {
@@ -777,14 +860,28 @@ public final class PlayerStore {
         }
         startingCommandSent = true
         if isStartingPlayback, commandFailures != failures { endStartingPlayback() }
-        if shuffle && !onMac {
+        if resendLater {
             try? await Task.sleep(for: remoteReshuffleDelay)
-            await setShuffle(true)
+            await sendShuffle(shuffle)
         }
+    }
+
+    /// Without `playsCarryModes`, shuffle is sent again once the list has loaded: librespot 0.8 loads a Web API play in
+    /// list order even while shuffling, and re-sending reshuffles it after the playing track. Sent together with the
+    /// play, Spotify may run the two in either order. True when the caller must send it: on a remote device, nothing
+    /// reports the load.
+    @discardableResult
+    private func resendShuffle(_ on: Bool, startingAt uri: String?) -> Bool {
+        guard !api.playsCarryModes, on || state?.shuffleState == true else { return false }
+        guard isLocalActive || activeDevice == nil || activeDevice?.name == localDeviceName else { return true }
+        pendingReshuffle = PendingReshuffle(on: on, startTrackID: uri.flatMap { Self.trackID(fromURI: $0) },
+                                            until: now().addingTimeInterval(10))
+        return false
     }
 
     /// Shuffle to re-send when the Mac reports the list it was just asked to play.
     struct PendingReshuffle {
+        let on: Bool
         let startTrackID: String?
         let until: Date
     }
@@ -798,7 +895,7 @@ public final class PlayerStore {
         guard now() < pending.until else { pendingReshuffle = nil; return }
         guard loaded || pending.startTrackID == nil || pending.startTrackID == trackID else { return }
         pendingReshuffle = nil
-        await setShuffle(true)
+        await sendShuffle(pending.on)
     }
 
     private static func trackID(fromURI uri: String) -> String? {

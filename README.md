@@ -56,6 +56,7 @@ librespot, which plays the audio, adds about 7 MB.
 **Playback**
 - The Mac itself is a Spotify Connect speaker (librespot runs as a child process and stops with the app)
 - Switch playback between your devices
+- Shuffle is on by default and remembered per list: switch it off for an album and it stays off for that album
 - Media keys, macOS Now Playing and Control Center integration
 - AppleScript support using Spotify's own dictionary, so existing scripts and tools keep working
 - Podcasts resume where you left off and play the next episode

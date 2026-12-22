@@ -151,6 +151,12 @@ public enum ConnectCommand: Sendable {
         var options: [String: Any] = [:]
         if let offset = request.offsetURI { options["skip_to"] = ["track_uri": offset] }
         if let position = request.positionMs { options["seek_to"] = position }
+        // Without it librespot loads every list in order; with it and no song named, it also starts at a random one.
+        // Repeat is switched off by every load too, unless it's named here.
+        var modes: [String: Any] = [:]
+        if let shuffled = request.shuffled { modes["shuffling_context"] = shuffled }
+        if let mode = request.repeatMode { modes["repeating_context"] = mode != .off; modes["repeating_track"] = mode == .track }
+        if !modes.isEmpty { options["player_options_override"] = modes }
         return ["endpoint": "play", "context": context, "options": options,
                 "play_origin": ["feature_identifier": "greedify"]]
     }

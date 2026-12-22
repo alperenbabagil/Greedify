@@ -99,19 +99,9 @@ struct PlayerBar: View {
     private var controls: some View {
         let player = model.player
         return HStack(spacing: 22) {
-            Button { Task { await player.setShuffle(!(player.state?.shuffleState ?? false)) } } label: { Image(systemName: "shuffle") }
-                .foregroundStyle(player.state?.shuffleState == true ? theme.accent : theme.textSecondary)
-                .iconLabel("Shuffle", hint: player.state?.shuffleState == true ? "Turn shuffle off" : "Turn shuffle on")
-                .accessibilityValue(Text(player.state?.shuffleState == true ? "On" : "Off"))
-                .skinnedControl(.button, active: player.state?.shuffleState == true)
+            ShuffleButton()
             TransportControls()
-            Button { Task { await player.setRepeat(nextRepeat(player.state?.repeatState ?? .off)) } } label: {
-                Image(systemName: player.state?.repeatState == .track ? "repeat.1" : "repeat")
-            }
-            .foregroundStyle((player.state?.repeatState ?? .off) == .off ? theme.textSecondary : theme.accent)
-            .iconLabel("Repeat", hint: "Change repeat: off, all, one")
-            .accessibilityValue(Text(repeatValue(player.state?.repeatState)))
-            .skinnedControl(.button, active: (player.state?.repeatState ?? .off) != .off)
+            RepeatButton()
         }
         .buttonStyle(.plain)
     }
@@ -138,10 +128,6 @@ struct PlayerBar: View {
                 .skinnedControl(.small)
         }
         .buttonStyle(.plain)
-    }
-
-    func nextRepeat(_ m: RepeatMode) -> RepeatMode {
-        switch m { case .off: .context; case .context: .track; case .track: .off }
     }
 }
 

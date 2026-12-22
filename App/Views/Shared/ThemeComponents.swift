@@ -7,7 +7,10 @@ extension View {
     func themed(_ role: TextRole) -> some View { modifier(ThemedText(role: role)) }
     func themedFont(_ style: ThemeFontStyle) -> some View { modifier(ThemedFont(style: style)) }
     func themedSurface(_ kind: SurfaceKind) -> some View { modifier(ThemedSurface(kind: kind)) }
-    func themedButton(_ role: ThemedButtonRole, capsule: Bool = true) -> some View { modifier(ThemedButton(role: role, capsule: capsule)) }
+    /// `active`: a switch that's on (a list's Shuffle), its label in the accent colour like the player bar's.
+    func themedButton(_ role: ThemedButtonRole, capsule: Bool = true, active: Bool = false) -> some View {
+        modifier(ThemedButton(role: role, capsule: capsule, active: active))
+    }
     /// Hover and selection highlight for sidebar and track rows.
     func themedRow(selected: Bool, hovering: Bool) -> some View { modifier(ThemedRow(selected: selected, hovering: hovering)) }
 }
@@ -113,19 +116,21 @@ private struct ThemedButton: ViewModifier {
     @Environment(\.theme) private var theme
     let role: ThemedButtonRole
     let capsule: Bool
+    let active: Bool
 
     func body(content: Content) -> some View {
         if theme.isSystem {
             if role == .primary {
                 if capsule { content.buttonStyle(.borderedProminent).buttonBorderShape(.capsule) } else { content.buttonStyle(.borderedProminent) }
             } else {
-                if capsule { content.buttonStyle(.bordered).buttonBorderShape(.capsule) } else { content.buttonStyle(.bordered) }
+                let label = content.foregroundStyle(active ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.primary))
+                if capsule { label.buttonStyle(.bordered).buttonBorderShape(.capsule) } else { label.buttonStyle(.bordered) }
             }
         } else if theme.isStripHeader, let spec = theme.style?.button {
             // A Winamp window's buttons are the skin's grey bevel buttons, labels included (winamp window spec).
-            content.buttonStyle(RecipeLabelButtonStyle(spec: spec, fallbackGlyph: theme.text))
+            content.buttonStyle(RecipeLabelButtonStyle(spec: spec, fallbackGlyph: theme.text, active: active))
         } else {
-            content.buttonStyle(ThemedButtonStyle(role: role, theme: theme))
+            content.buttonStyle(ThemedButtonStyle(role: role, theme: theme, active: active))
         }
     }
 }
@@ -133,6 +138,7 @@ private struct ThemedButton: ViewModifier {
 struct ThemedButtonStyle: ButtonStyle {
     let role: ThemedButtonRole
     let theme: ResolvedTheme
+    var active = false
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
@@ -157,6 +163,11 @@ struct ThemedButtonStyle: ButtonStyle {
     }
 
     private func foreground(_ primary: Bool) -> Color {
+        if active, !primary { return theme.accent }
+        return colour(primary)
+    }
+
+    private func colour(_ primary: Bool) -> Color {
         switch theme.buttonStyle {
         case .flat, .outlined: primary ? theme.accent : theme.text
         case .filled, .bevel: primary ? theme.onAccent : theme.text

@@ -3,6 +3,9 @@ import Foundation
 
 /// In-memory `SpotifyAPI` for store tests. Configure the `var`s, inspect `calls`.
 actor FakeSpotifyAPI: SpotifyAPI {
+    /// True as for Spotify's internal API, whose plays carry the shuffle mode.
+    nonisolated let playsCarryModes: Bool
+    init(playsCarryModes: Bool = false) { self.playsCarryModes = playsCarryModes }
     var calls: [String] = []
     var state: PlaybackState?
     var deviceList: [Device] = []

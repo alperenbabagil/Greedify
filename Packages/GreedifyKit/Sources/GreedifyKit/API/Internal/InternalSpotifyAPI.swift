@@ -167,6 +167,7 @@ public actor InternalSpotifyAPI: SpotifyAPI {
     public func previous() async throws { try await command(.previous) }
     public func seek(toMs: Int) async throws { try await command(.seek(toMs)) }
     public func setShuffle(_ on: Bool) async throws { try await command(.shuffle(on)) }
+    public nonisolated var playsCarryModes: Bool { true }
     public func setRepeat(_ mode: RepeatMode) async throws { try await command(.repeatMode(mode)) }
     public func addToQueue(uri: String) async throws { try await command(.addToQueue(uri)) }
 
