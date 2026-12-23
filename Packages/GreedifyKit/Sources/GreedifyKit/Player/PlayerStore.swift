@@ -294,6 +294,7 @@ public final class PlayerStore {
             nudge()
             await refresh() // where did playback go?
         case .sessionLost:
+            if reattach != nil { resumeTask?.cancel() } // waiting to try again: the next login starts over
             guard isLocalActive, isPlaying, let track else {
                 // Not held: the speaker may be restarted mid-song. Record why, so a music-kept-playing report is diagnosable.
                 ErrorLog.shared.note("speaker session lost but not held (localActive=\(isLocalActive) playing=\(isPlaying) track=\(self.track != nil))")
@@ -311,6 +312,7 @@ public final class PlayerStore {
         case .speakerReady:
             guard let pending = reattach else { return }
             reattach = nil
+            resumeTask?.cancel()
             // In a task: the speaker's events must keep flowing while it registers.
             resumeTask = Task { [weak self] in await self?.reattachSpeaker(pending) }
         case .volume(let percent):
@@ -354,6 +356,9 @@ public final class PlayerStore {
     private var reattachNext: Track?
     /// Between device-list checks while a held speaker registers again: the music may be waiting.
     var reattachPollInterval: Duration = .milliseconds(250)
+    /// How often, and how far apart, a reattach that doesn't reach the speaker is sent.
+    static let reattachAttempts = 10
+    var reattachRetryDelay: Duration = .milliseconds(500)
     /// A volume set while the speaker was held.
     private var reattachVolume: Int?
     /// The play request reaches librespot a moment after it's sent: start that much further on.
@@ -379,6 +384,7 @@ public final class PlayerStore {
     private func speakerLost(resume: Bool) {
         guard let s = state, s.item != nil, isLocalActive || s.device?.name == localDeviceName else { return }
         let position = clock.positionMs(at: now())
+        if reattach != nil { resumeTask?.cancel() } // waiting to try again: the next speaker starts over
         if reattach != .nextSong { // a song that had ended still goes on to the next one
             reattach = resume && (s.isPlaying || reattach == .inPlace) ? .at(positionMs: position) : nil
         }
@@ -395,11 +401,16 @@ public final class PlayerStore {
     /// (paused) and sometimes deletes it, so neither a transfer nor a plain resume is reliable. For the song
     /// librespot already plays, a play request is only a seek. A replaced speaker resumes through a transfer:
     /// librespot 0.8 starts one playing whenever Spotify thinks it plays, `play: false` or not.
-    private func reattachSpeaker(_ how: Reattach) async {
-        defer { resumeTask = nil }
+    ///
+    /// "Logged in" comes before "reachable": librespot opens its Connect socket only after its session, and until it
+    /// registers, Spotify still lists the speaker and sends commands to its closed socket (`isUnreachable`). So a
+    /// reattach that didn't arrive is sent again, and until then the speaker counts as held.
+    private func reattachSpeaker(_ first: Reattach) async {
+        defer { if !Task.isCancelled { resumeTask = nil } } // cancelled: a newer one may be running
         var id: String?
         for _ in 0..<Self.deviceWaitAttempts * 4 {
             try? await Task.sleep(for: reattachPollInterval)
+            guard !Task.isCancelled else { return }
             guard let list = try? await api.devices() else { continue }
             devices = list
             devicesFetched = true
@@ -409,28 +420,44 @@ public final class PlayerStore {
             ErrorLog.shared.record("\(localDeviceName) didn't register after its session closed; not resuming", category: "player")
             return
         }
-        ErrorLog.shared.note("reattaching the speaker (\(String(describing: how)))")
-        do {
-            switch how {
-            case .at(let position):
-                try await api.transferPlayback(to: id, play: true)
-                try await afterTransfer { try await api.seek(toMs: position) }
-            case .nextSong where reattachNext != nil && reattachSong?.contextURI != nil:
-                reattachedDevice = id
-                do {
-                    try await api.play(.context(reattachSong!.contextURI!, startingAt: reattachNext!.uri), deviceID: id)
+        var how = first
+        for attempt in 1...Self.reattachAttempts {
+            ErrorLog.shared.note("reattaching the speaker (\(String(describing: how)), attempt \(attempt))")
+            do {
+                return try await giveBack(how, to: id)
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard attempt < Self.reattachAttempts, Self.isUnreachable(error) else {
+                    if let e = error as? SpotifyError { record(e) }
+                    else { ErrorLog.shared.record("reattaching the speaker: \(error)", category: "player") }
                     return
-                } catch {
-                    // e.g. a song the user queued isn't in the context: let the old song run out instead
-                    try await playReattachSong(how, on: id)
                 }
-            case .inPlace, .nextSong:
+            }
+            reattachedDevice = nil
+            reattach = how
+            try? await Task.sleep(for: reattachRetryDelay)
+            // The song may have changed or ended meanwhile; a command of the user's clears it.
+            guard !Task.isCancelled, let next = reattach else { return }
+            reattach = nil
+            how = next
+        }
+    }
+
+    private func giveBack(_ how: Reattach, to id: String) async throws {
+        switch how {
+        case .at(let position):
+            try await api.transferPlayback(to: id, play: true)
+            try await afterTransfer { try await api.seek(toMs: position) }
+        case .nextSong where reattachNext != nil && reattachSong?.contextURI != nil:
+            reattachedDevice = id
+            do {
+                try await api.play(.context(reattachSong!.contextURI!, startingAt: reattachNext!.uri), deviceID: id)
+            } catch where !Self.isUnreachable(error) {
+                // e.g. a song the user queued isn't in the context: let the old song run out instead
                 try await playReattachSong(how, on: id)
             }
-        } catch let e as SpotifyError {
-            record(e)
-        } catch {
-            ErrorLog.shared.record("reattaching the speaker: \(error)", category: "player")
+        case .inPlace, .nextSong:
+            try await playReattachSong(how, on: id)
         }
     }
 
@@ -572,6 +599,13 @@ public final class PlayerStore {
         }
     }
 
+    /// Spotify couldn't deliver a command: the device's connection is closed (502) or gone (410, and then 404
+    /// `DEVICE_NOT_FOUND`, the only 404 that is `.http`). A device that got the command and refused it answers 400.
+    private nonisolated static func isUnreachable(_ error: any Error) -> Bool {
+        guard case SpotifyError.http(let status, _) = error else { return false }
+        return [404, 410, 502, 503, 504].contains(status)
+    }
+
     /// Restarts librespot. Its connection to Spotify can go stale (sleep, network change); librespot reconnects
     /// by itself, but the new connection may never register the Mac as a Connect device again.
     public var restartSpeaker: (@MainActor () async -> Void)?
@@ -624,7 +658,10 @@ public final class PlayerStore {
         } else if isPlaying {
             let wasLocal = isLocalActive
             clock.setPlaying(false, at: now())
-            await perform { [api] _ in try await api.pause() }
+            await perform { [api] _ in
+                do { try await api.pause() }
+                catch where wasLocal && Self.isUnreachable(error) {} // confirmLocalPause stops the music
+            }
             if wasLocal { confirmLocalPause() }
         } else {
             clock.setPlaying(true, at: now())

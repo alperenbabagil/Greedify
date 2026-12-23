@@ -19,8 +19,10 @@ public enum SpotifyError: Error, Equatable, Sendable {
         struct Envelope: Decodable {
             struct Inner: Decodable { let message: String?; let reason: String? }
             let error: Inner?
+            let error_type: String? // Connect's own errors
         }
-        let inner = (try? JSONDecoder().decode(Envelope.self, from: body))?.error
+        let envelope = try? JSONDecoder().decode(Envelope.self, from: body)
+        let inner = envelope?.error
         let message = inner?.message ?? ""
         let reason = inner?.reason ?? ""
         switch status {
@@ -30,6 +32,8 @@ public enum SpotifyError: Error, Equatable, Sendable {
             return .rateLimited(retryAfter: seconds, quotaExceeded: reason == "QUOTA_EXCEEDED" || message.contains("QUOTA_EXCEEDED"))
         case 404 where reason == "NO_ACTIVE_DEVICE" || message.localizedCaseInsensitiveContains("no active device"):
             return .noActiveDevice
+        case 404 where envelope?.error_type == "DEVICE_NOT_FOUND": // the device is gone, not what it was asked to play
+            return .http(status: status, message: "DEVICE_NOT_FOUND")
         case 404:
             return .notFound
         case 403:

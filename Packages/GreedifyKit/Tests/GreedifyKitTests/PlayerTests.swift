@@ -325,6 +325,99 @@ struct PlayerStoreTests {
         #expect(store.state?.shuffleState == true)
     }
 
+    static let unreachable = SpotifyError.http(status: 502, message: "")
+
+    /// librespot logs in a moment before it registers again, and Spotify still lists it from before: a play sent in
+    /// between goes to its closed connection (502). It's sent again, from where the song has got to, with no error.
+    @Test func aReattachThatDoesNotReachTheSpeakerYetIsSentAgain() async {
+        let api = FakeSpotifyAPI()
+        let clock = TestNow(Date(timeIntervalSince1970: 0))
+        let store = await heldSpeaker(api, clock: clock)
+        await api.fail("play", with: Self.unreachable)
+        await api.fail("play", with: .http(status: 410, message: ""))
+        await api.fail("play", with: .from(status: 404, headers: [:], body: Data(#"{"error_type":"DEVICE_NOT_FOUND"}"#.utf8)))
+        store.reattachRetryDelay = .zero
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.calls.suffix(4) == Array(repeating: "play(spotify:playlist:p,mac)", count: 4))
+        #expect(store.lastError == nil)
+        #expect(!store.holdsSpeaker)
+        await store.apply(.playing(trackID: "t1", positionMs: 5300))
+        #expect(await api.calls.suffix(2) == ["shuffle(true)", "repeat(context)"])
+    }
+
+    /// Waits (up to a second) until the first play failed and the speaker is held for the next one.
+    func firstAttemptFailed(_ store: PlayerStore, _ api: FakeSpotifyAPI) async {
+        for _ in 0..<1000 {
+            if await api.calls.contains(where: { $0.hasPrefix("play(") }), store.holdsSpeaker { return }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        Issue.record("the speaker isn't held for another attempt")
+    }
+
+    /// While it waits to be sent again the speaker is still held, so a preloaded song that starts then is the one
+    /// it's given back.
+    @Test func aSongThatStartsBetweenReattachAttemptsIsTheOneReattached() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        await api.fail("play", with: Self.unreachable)
+        store.reattachRetryDelay = .milliseconds(300)
+        await store.apply(.speakerReady)
+        let attempt = store.resumeTask
+        await firstAttemptFailed(store, api)
+        await store.apply(.trackChanged(Track(id: "t2", name: "Next", uri: "spotify:track:t2", durationMs: 180_000, artists: [],
+                                              album: AlbumRef(id: nil, name: "", uri: "", images: []))))
+        await store.apply(.playing(trackID: "t2", positionMs: 0))
+        await attempt?.value
+        #expect(await api.lastPlay?.offsetURI == "spotify:track:t2")
+        #expect(await api.lastPlay?.positionMs == PlayerStore.reattachLeadMs)
+        #expect(store.lastError == nil)
+    }
+
+    /// The user's own command wins over sending it again.
+    @Test func aCommandBetweenReattachAttemptsCancelsThem() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        await api.fail("play", with: Self.unreachable)
+        store.reattachRetryDelay = .milliseconds(100)
+        await store.apply(.speakerReady)
+        let attempt = store.resumeTask
+        await firstAttemptFailed(store, api)
+        await store.next()
+        await attempt?.value
+        #expect(await api.calls.filter { $0.hasPrefix("play(") }.count == 1)
+        #expect(await api.calls.contains("next"))
+    }
+
+    /// A speaker that never becomes reachable is reported in the end.
+    @Test func aReattachThatNeverArrivesIsReported() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        for _ in 0..<PlayerStore.reattachAttempts { await api.fail("play", with: Self.unreachable) }
+        store.reattachRetryDelay = .zero
+        await store.apply(.speakerReady)
+        await store.resumeTask?.value
+        #expect(await api.calls.filter { $0.hasPrefix("play(") }.count == PlayerStore.reattachAttempts)
+        #expect(store.lastError == Self.unreachable)
+        #expect(!store.holdsSpeaker)
+    }
+
+    /// Spotify can't deliver a pause to the cut-off Mac speaker either: it's restarted, which stops the music, so
+    /// there's nothing to report.
+    @Test func aPauseThatCannotReachTheMacSpeakerStopsItWithoutAnError() async {
+        let api = FakeSpotifyAPI()
+        let store = await heldSpeaker(api, clock: TestNow(Date(timeIntervalSince1970: 0)))
+        var restarts = 0
+        store.restartSpeaker = { restarts += 1 }
+        store.pauseConfirmWindow = .zero
+        await api.fail("pause", with: Self.unreachable)
+        await store.togglePlayPause()
+        await store.pauseConfirmTask?.value
+        #expect(restarts == 1)
+        #expect(!store.isPlaying)
+        #expect(store.lastError == nil)
+    }
+
     /// Volume, shuffle and repeat can't reach a held speaker, and restarting it for them would cut the music:
     /// they wait for the reattach.
     @Test func settingsChangedWhileHeldWaitForTheReattach() async {
